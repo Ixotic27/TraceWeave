@@ -2,7 +2,7 @@
 const $ = selector => document.querySelector(selector);
 const $$ = selector => [...document.querySelectorAll(selector)];
 const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
-const labels = {normalized:'Ready to export', needs_mapping:'Needs review', drift:'Format changed', quarantined:'Couldn’t process'};
+const labels = {normalized:'Ready to export', needs_mapping:'Needs review', drift:'Format changed', parsed:'Parsed', quarantined:'Couldn’t process'};
 const fieldNames = {src_ip:'Source IP', dst_ip:'Destination IP', action:'Action', src_port:'Source port', dst_port:'Destination port', protocol:'Protocol', timestamp:'Time'};
 const fieldHelp = {src_ip:'Where traffic came from', dst_ip:'Where traffic was going', action:'Whether the device allowed or denied traffic', src_port:'Port used by the sender', dst_port:'Port on the receiving device', protocol:'TCP, UDP, ICMP, or ICMPv6', timestamp:'Date and time, including timezone'};
 let state = {events:[], counts:{}, contracts:[], audit:[], targets:[]};
@@ -30,7 +30,7 @@ function setConnection(ok) {
   if (hosted) $('#connection-message').textContent = 'The workspace is reconnecting. Wait a moment, then refresh.';
   $$('[data-import]').forEach(button => button.disabled = !ok);
   $('#verify').disabled = !ok || !state.events.length;
-  $('#export').disabled = !ok || !state.counts.normalized;
+  $('#export').disabled = !ok || !state.events.length;
   $('#import-submit').disabled = !ok || importing;
   if ($('#approve')) $('#approve').disabled = !ok;
   if ($('#rollback')) $('#rollback').disabled = !ok;
@@ -111,7 +111,7 @@ function renderEvents() {
   $('#empty').hidden = !!rows.length;
   const hasData = state.events.length > 0;
   $('#empty-title').textContent = hasData ? 'No logs match these filters' : 'Start with your first log file';
-  $('#empty-description').textContent = hasData ? 'Try a different search, source, or status to find your logs.' : 'Add logs from a firewall, gateway, or other network device. We’ll keep the originals and help you review the important fields.';
+  $('#empty-description').textContent = hasData ? 'Try a different search, source, or status to find your logs.' : 'Add logs from your application, server, database, or network device. We’ll keep the originals and show known error explanations and next steps.';
   $('#empty-action').textContent = hasData ? 'Clear filters' : '＋ Add your first logs';
   $('#empty-action').toggleAttribute('data-import', !hasData);
   $('#empty-action').disabled = !connected && !hasData;
@@ -162,6 +162,11 @@ function friendlyError(text) {
   if (text.includes('Unsupported structure')) return 'This log format is not supported yet. Its original content is saved and available to download.';
   return text;
 }
+function renderDiagnosis(diagnosis) {
+  if (!diagnosis) return '<div class="diagnosis-card"><strong>Log explanation unavailable</strong><p>This saved record predates log diagnosis or its original content failed integrity verification.</p></div>';
+  const identified = diagnosis.status === 'identified';
+  return `<section class="diagnosis-card ${identified ? 'identified' : 'unrecognized'}"><div class="diagnosis-heading"><strong>Log explanation</strong><span>${identified ? 'Known pattern' : 'No known match'}</span></div><h3>${esc(diagnosis.title)}</h3><p>${esc(diagnosis.explanation)}</p><strong>Suggested next steps</strong><ul>${diagnosis.recommended_actions.map(action => `<li>${esc(action)}</li>`).join('')}</ul><small>Guidance only. TraceWeave did not change your code or configuration.</small></section>`;
+}
 function inspect(id) {
   const row = state.events.find(item => item.id === id);
   if (!row) return;
@@ -171,15 +176,15 @@ function inspect(id) {
   const mapping = active ? JSON.parse(active.mapping) : row.suggested_mapping;
   const keys = Object.keys(row.fields);
   const matching = state.events.filter(item => item.source === row.source && item.fingerprint === row.fingerprint).length;
-  const explanations = {normalized:'These fields passed validation and are included in your export.',needs_mapping:'Check the suggested field names below. Saving applies your choices to matching logs from this source.',drift:'This source is sending a different set of fields. Review the new structure before exporting.',quarantined:'This log could not pass processing. The original is saved. Check the reason below.'};
+  const explanations = {normalized:'These fields passed validation. The source fields are also included in your export.',needs_mapping:'The dynamic source fields are included in export. You can optionally review suggested common meanings below.',drift:'The dynamic source fields are included in export. Review the new structure before saving updated common-field settings.',parsed:row.event_class === 'application_log' ? 'This application log is retained in its original fields. No network-field mapping was applied.' : 'This plain-text record is included as a message field. No field meanings were inferred.',quarantined:'This log could not pass processing. Its status and errors are exported; the original is saved separately.'};
   const errors = row.errors.filter(error => !['Review source mapping before export','Structure changed; review mapping before export'].includes(error));
   $('#detail-source').textContent = `${row.source} · ${row.format}`;
   $('#detail-title').textContent = `Log #${row.id}`;
-  $('#detail-content').innerHTML = `<div class="detail-summary"><span class="status ${row.status}">${labels[row.status]}</span><p>${explanations[row.status]}</p></div><div id="detail-error" class="form-error" role="alert" hidden></div>${errors.length ? `<div class="validation-note"><strong>What needs attention</strong><ul>${errors.map(error => `<li>${esc(friendlyError(error))}</li>`).join('')}</ul></div>` : ''}
+  $('#detail-content').innerHTML = `<div class="detail-summary"><span class="status ${row.status}">${labels[row.status]}</span><p>${explanations[row.status]}</p></div>${renderDiagnosis(row.diagnosis)}<div id="detail-error" class="form-error" role="alert" hidden></div>${errors.length ? `<div class="validation-note"><strong>What needs attention</strong><ul>${errors.map(error => `<li>${esc(friendlyError(error))}</li>`).join('')}</ul></div>` : ''}
     ${row.ai_suggestions?.length ? `<div class="ai-note"><strong>${row.ai_suggestions.length === 1 ? 'Possible field match' : 'Possible field matches'}</strong><p>${row.ai_suggestions.map(item => `${esc(item.field)} → ${esc(fieldNames[item.target])}`).join(' · ')}</p><small>Check the meaning against your device documentation before saving.</small></div>` : ''}
     ${row.warnings?.length ? `<div class="validation-note"><strong>About this log type</strong><ul>${row.warnings.map(message => `<li>${esc(message)}</li>`).join('')}</ul></div>` : ''}
-    <h3>${row.status === 'normalized' ? 'Reviewed fields' : 'Suggested fields'}</h3><dl class="field-values">${Object.entries(fieldNames).map(([target,label]) => `<div><dt>${label}</dt><dd>${esc(row.canonical[target] ?? 'Not identified')}</dd></div>`).join('')}</dl>
-    ${keys.length ? `<details class="mapping-section" ${row.status !== 'normalized' ? 'open' : ''}><summary>${row.status === 'normalized' ? 'Edit field settings' : 'Review field settings'}</summary><p>Match each meaning on the left to a field in your log. Check your device’s documentation if you’re unsure. Required fields must be assigned.</p><div id="mapping-fields">${Object.entries(fieldNames).map(([target,label]) => `<div class="mapping-row"><label for="map-${target}">${label} ${required.includes(target) ? '<span class="required-label">Required</span>' : '<span class="optional-label">Optional</span>'}<small>${fieldHelp[target]}</small></label><select id="map-${target}" data-target="${target}"><option value="">${required.includes(target) ? 'Choose a field…' : 'Leave unassigned'}</option>${keys.map((key,index) => `<option value="${index}" ${mapping[key] === target ? 'selected' : ''}>${esc(key)} — ${esc(String(row.fields[key]).slice(0,80))}</option>`).join('')}</select></div>`).join('')}</div><div class="mapping-footer"><p>Applies to ${countText(matching)} with this structure from <strong>${esc(row.source)}</strong>, plus future matches. Invalid values remain excluded from export.</p><div class="detail-actions"><button class="button primary" id="approve" ${!connected ? 'disabled' : ''}>Save settings & process logs</button>${active && state.contracts.some(rule => rule.source === row.source && rule.fingerprint === row.fingerprint && rule.version < active.version) ? `<button class="button" id="rollback" ${!connected ? 'disabled' : ''}>Restore previous settings</button>` : ''}</div></div></details>` : ''}
+    ${row.event_class !== 'application_log' ? `<h3>${row.status === 'normalized' ? 'Reviewed fields' : 'Suggested fields'}</h3><dl class="field-values">${Object.entries(fieldNames).map(([target,label]) => `<div><dt>${label}</dt><dd>${esc(row.canonical[target] ?? 'Not identified')}</dd></div>`).join('')}</dl>` : ''}
+    ${keys.length && row.format !== 'Text' && row.event_class !== 'application_log' ? `<details class="mapping-section" ${row.status !== 'normalized' ? 'open' : ''}><summary>${row.status === 'normalized' ? 'Edit field settings' : 'Review field settings'}</summary><p>Match each meaning on the left to a field in your log. Check your device’s documentation if you’re unsure. Required fields must be assigned.</p><div id="mapping-fields">${Object.entries(fieldNames).map(([target,label]) => `<div class="mapping-row"><label for="map-${target}">${label} ${required.includes(target) ? '<span class="required-label">Required</span>' : '<span class="optional-label">Optional</span>'}<small>${fieldHelp[target]}</small></label><select id="map-${target}" data-target="${target}"><option value="">${required.includes(target) ? 'Choose a field…' : 'Leave unassigned'}</option>${keys.map((key,index) => `<option value="${index}" ${mapping[key] === target ? 'selected' : ''}>${esc(key)} — ${esc(String(row.fields[key]).slice(0,80))}</option>`).join('')}</select></div>`).join('')}</div><div class="mapping-footer"><p>Applies to ${countText(matching)} with this structure from <strong>${esc(row.source)}</strong>, plus future uploads. Invalid normalized values remain identified in the export.</p><div class="detail-actions"><button class="button primary" id="approve" ${!connected ? 'disabled' : ''}>Save settings & process logs</button>${active && state.contracts.some(rule => rule.source === row.source && rule.fingerprint === row.fingerprint && rule.version < active.version) ? `<button class="button" id="rollback" ${!connected ? 'disabled' : ''}>Restore previous settings</button>` : ''}</div></div></details>` : ''}
     <details class="detail-section"><summary>Original log</summary><p>Exactly what was received. Download preserves the original bytes, including line endings.</p><pre>${esc(row.raw_text)}</pre><button class="button" id="download-raw">↓ Download original</button></details>
     <details class="detail-section"><summary>Technical details & field history</summary><p>Each reviewed value can be traced to its original field.</p>${Object.entries(row.lineage).map(([target,line]) => `<div class="lineage-item"><strong>${esc(fieldNames[target])}</strong><span>From <code>${esc(line.selector)}</code> · original value <code>${esc(JSON.stringify(line.original_value))}</code></span></div>`).join('')}<h3>Original content checksum (SHA-256)</h3><code class="raw-hash">${esc(row.raw_sha256)}</code><p>Checks local byte consistency; it does not verify the sending device.</p><h3>Output schema</h3><code>${esc(row.schema)}</code><h3>Additional fields kept from your log</h3><pre>${esc(JSON.stringify(row.unmapped,null,2))}</pre><button class="button" id="show-history">View processing history (${row.revision})</button><div id="history-panel"></div></details>`;
   if (!$('#detail-dialog').open) $('#detail-dialog').showModal();
@@ -226,7 +231,7 @@ document.addEventListener('click', async event => {
     if (button.id === 'review-next') inspect(state.events.find(isReview).id);
     if (['refresh','retry'].includes(button.id)) { await refresh(); $('#notice').hidden = true; }
     if (button.id === 'verify') { const result = await api('/api/verify'); notify(result.failed.length ? `${countText(result.failed.length)} failed the original-content check. Affected IDs: ${result.failed.join(', ')}.` : `All ${countText(result.verified)} match their saved original bytes.`, !!result.failed.length); }
-    if (button.id === 'export') { const response = await request('/api/export'); download(await response.blob(),'traceweave-logs.ndjson'); notify('Your reviewed logs have been exported as NDJSON.'); }
+    if (button.id === 'export') { const response = await request('/api/export'); download(await response.blob(),'traceweave-records.ndjson'); notify('All log results have been exported as NDJSON. Raw log contents are excluded.'); }
     if (button.id === 'download-raw') download(Uint8Array.from(atob(selected.raw_base64), char => char.charCodeAt(0)), `log-${selected.id}-original.log`);
     if (button.id === 'show-history') { const rows = await api(`/api/history?id=${selected.id}`); $('#history-panel').innerHTML = rows.map(row => `<div class="history-item"><strong>Revision ${row.revision} · ${labels[row.status]}</strong><p>${row.contract_version ? `Field settings version ${row.contract_version}` : 'No approved field settings'}</p><pre>${esc(JSON.stringify(row.canonical,null,2))}</pre></div>`).join(''); }
     if (button.id === 'approve') {
@@ -248,7 +253,7 @@ document.addEventListener('click', async event => {
     else notify(error.message,true);
   } finally {
     if (busy) button.disabled = !connected && !['retry','refresh'].includes(button.id);
-    if (busy) { $('#verify').disabled = !connected || !state.events.length; $('#export').disabled = !connected || !state.counts.normalized; }
+    if (busy) { $('#verify').disabled = !connected || !state.events.length; $('#export').disabled = !connected || !state.events.length; }
   }
 });
 $('#search').addEventListener('input', () => { page = 1; renderEvents(); });

@@ -8,12 +8,14 @@ import hashlib
 import ipaddress
 import io
 import json
+import math
 import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from xml.etree import ElementTree as ET
 from .adapters import pfsense_record, profile_for, profile_value
+from .diagnostics import diagnose
 from .learning import propose
 
 TARGETS = ("src_ip", "dst_ip", "src_port", "dst_port", "action", "timestamp", "protocol")
@@ -48,6 +50,17 @@ def pairs_unique(pairs):
     return result
 
 
+def reject_json_constant(value):
+    raise ValueError(f"Invalid JSON constant: {value}")
+
+
+def parse_json_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("JSON number is outside the supported finite range")
+    return number
+
+
 def flatten(value, prefix=""):
     result = {}
     if not isinstance(value, dict):
@@ -73,7 +86,7 @@ def parse_record(raw):
         if parsed:
             return parsed
     if text.startswith("{"):
-        fields = flatten(json.loads(text, object_pairs_hook=pairs_unique))
+        fields = flatten(json.loads(text, object_pairs_hook=pairs_unique, parse_constant=reject_json_constant, parse_float=parse_json_float))
         return "JSON", fields
     if text.startswith("<") and not re.match(r"^<\d{1,3}>", text):
         if "<!" in text:
@@ -108,7 +121,7 @@ def parse_record(raw):
         return "CSV", pairs_unique(list(zip(rows[0], rows[1])))
     matches = list(KV.finditer(text))
     if not matches:
-        raise ValueError("Unsupported structure; supply a supported record or add an adapter")
+        return "Text", {"message": text}
     # A syslog envelope may precede the payload. Other unmatched text is unsafe.
     cursor = matches[0].start() if fmt == "Syslog/KV" else 0
     pairs = []
@@ -232,10 +245,11 @@ class Engine:
         row = self.db.execute("SELECT * FROM events WHERE id=?", (event_id,)).fetchone()
         raw = bytes(row["raw"])
         revision = self.db.execute("SELECT COUNT(*) FROM results WHERE event_id=?", (event_id,)).fetchone()[0] + 1
-        result = {"id": event_id, "revision": revision, "source": row["source"], "raw_sha256": row["sha256"], "raw_base64": base64.b64encode(raw).decode(), "raw_text": raw.decode("utf-8", errors="replace"), "schema": "traceweave.network/0.1", "status": "quarantined", "format": "Unknown", "fingerprint": "", "fields": {}, "canonical": {}, "lineage": {}, "unmapped": {}, "errors": [], "suggested_mapping": {}, "contract_version": None}
+        result = {"id": event_id, "revision": revision, "source": row["source"], "raw_sha256": row["sha256"], "raw_base64": base64.b64encode(raw).decode(), "raw_text": raw.decode("utf-8", errors="replace"), "schema": "traceweave.network/0.1", "status": "quarantined", "format": "Unknown", "fingerprint": "", "fields": {}, "canonical": {}, "lineage": {}, "unmapped": {}, "errors": [], "suggested_mapping": {}, "contract_version": None, "diagnosis": None}
         if digest(raw) != row["sha256"]:
             result["errors"] = ["Raw evidence hash mismatch"]
         else:
+            result["diagnosis"] = diagnose(raw)
             try:
                 fmt, fields = parse_record(raw)
                 profile = profile_for(fmt, fields)
@@ -243,23 +257,26 @@ class Engine:
                 proposed = suggest(fields) if profile["id"] == "generic/1" else profile["mapping"]
                 ai_evidence = []
                 # Reviewed vendor semantics and existing aliases take precedence.
-                if self.use_model and profile["id"] == "generic/1":
+                if self.use_model and profile["id"] == "generic/1" and fmt != "Text":
                     additions, ai_evidence = propose(fields, proposed, convert)
                     proposed = {**proposed, **additions}
                 result["ai_suggestions"] = ai_evidence
                 result.update(format=fmt, fields=fields, fingerprint=fp, suggested_mapping=proposed, profile=profile, event_class=profile["event_class"], warnings=profile["warnings"])
                 contract = self.db.execute("SELECT * FROM contracts WHERE source=? AND fingerprint=? AND active=1 ORDER BY version DESC LIMIT 1", (row["source"], fp)).fetchone()
                 mapping = json.loads(contract["mapping"]) if contract else proposed
-                canonical, lineage, extras, errors = normalize(fields, mapping, profile)
-                result.update(canonical=canonical, lineage=lineage, unmapped=extras, errors=errors)
-                if contract:
-                    result["contract_version"] = contract["version"]
-                    if not errors:
-                        result["status"] = "normalized"
+                if fmt == "Text" or profile["event_class"] == "application_log":
+                    result.update(canonical={}, lineage={}, unmapped=fields, errors=[], status="parsed")
                 else:
-                    known = self.db.execute("SELECT 1 FROM contracts WHERE source=? LIMIT 1", (row["source"],)).fetchone()
-                    result["status"] = "drift" if known else "needs_mapping"
-                    result["errors"].insert(0, "Structure changed; review mapping before export" if known else "Review source mapping before export")
+                    canonical, lineage, extras, errors = normalize(fields, mapping, profile)
+                    result.update(canonical=canonical, lineage=lineage, unmapped=extras, errors=errors)
+                    if contract:
+                        result["contract_version"] = contract["version"]
+                        if not errors:
+                            result["status"] = "normalized"
+                    else:
+                        known = self.db.execute("SELECT 1 FROM contracts WHERE source=? LIMIT 1", (row["source"],)).fetchone()
+                        result["status"] = "drift" if known else "needs_mapping"
+                        result["errors"].insert(0, "Structure changed; review mapping before export" if known else "Review source mapping before export")
             except (ValueError, UnicodeError, ET.ParseError, RecursionError, csv.Error) as exc:
                 result["errors"] = [str(exc)]
         for line in result["lineage"].values():
@@ -325,10 +342,43 @@ class Engine:
         failed = [r["id"] for r in meaningful if digest(bytes(r["raw"])) != r["sha256"]]
         return {"records": len(meaningful), "verified": len(meaningful) - len(failed), "failed": failed, "scope": "Local byte integrity, not proof of origin or tamper-proof storage"}
 
-    def export(self):
-        return [r for r in self.latest() if r["status"] == "normalized"]
+    def export(self, include_originals=False, reviewed_only=False):
+        rows = self.latest()
+        if reviewed_only:
+            rows = [row for row in rows if row["status"] == "normalized"]
+        exported = []
+        for row in rows:
+            record = {
+                "schema": "traceweave.record/1",
+                "id": row["id"],
+                "revision": row["revision"],
+                "source": row["source"],
+                "format": row["format"],
+                "status": row["status"],
+                "raw_sha256": row["raw_sha256"],
+                "fields": row["fields"],
+                "errors": row["errors"],
+                "warnings": row.get("warnings", []),
+            }
+            if row["status"] == "normalized":
+                record["normalized"] = row["canonical"]
+                if row["lineage"]:
+                    record["lineage"] = row["lineage"]
+            if row.get("event_class"):
+                record["event_class"] = row["event_class"]
+            if row["contract_version"] is not None:
+                record["contract_version"] = row["contract_version"]
+            if row["suggested_mapping"] and row["status"] != "normalized":
+                record["suggested_mapping"] = row["suggested_mapping"]
+            if row.get("diagnosis"):
+                record["diagnosis"] = row["diagnosis"]
+            if include_originals:
+                record["raw_text"] = row["raw_text"]
+                record["raw_base64"] = row["raw_base64"]
+            exported.append(record)
+        return exported
 
     def state(self):
         rows = self.latest()
         raw_bytes = sum(len(base64.b64decode(row["raw_base64"])) for row in rows)
-        return {"events": rows, "counts": {s: sum(r["status"] == s for r in rows) for s in ("normalized", "needs_mapping", "drift", "quarantined")}, "raw_bytes": raw_bytes, "audit": [dict(r) for r in self.db.execute("SELECT * FROM audit ORDER BY id DESC LIMIT 30")], "contracts": [dict(r) for r in self.db.execute("SELECT * FROM contracts ORDER BY source,version")], "targets": TARGETS}
+        return {"events": rows, "counts": {s: sum(r["status"] == s for r in rows) for s in ("normalized", "needs_mapping", "drift", "parsed", "quarantined")}, "raw_bytes": raw_bytes, "audit": [dict(r) for r in self.db.execute("SELECT * FROM audit ORDER BY id DESC LIMIT 30")], "contracts": [dict(r) for r in self.db.execute("SELECT * FROM contracts ORDER BY source,version")], "targets": TARGETS}

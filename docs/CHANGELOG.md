@@ -376,3 +376,74 @@ Simplify product language; separate sign-in and registration views; report deplo
 - Modified: `web/app.js`
 - Modified: `web/index.html`
 - Modified: `web/style.css`
+
+## 2026-12-29T14:10:22.831313+00:00
+
+Development server started; automatic file-change tracking enabled
+
+- Added: `datasets/model/field_labels.json`
+- Added: `Dockerfile`
+- Added: `docs/ARCHITECTURE.md`
+- Added: `docs/DECISIONS.md`
+- Added: `docs/EASY_GUIDE.md`
+- Added: `docs/GOOGLE_SIGNIN.md`
+- Added: `docs/HOSTING.md`
+- Added: `docs/MODEL_CARD.md`
+- Added: `docs/NEXT_STEPS.md`
+- Added: `docs/PROBLEM_STATEMENT.md`
+- Added: `docs/RESOURCE_MANIFEST.md`
+- Added: `docs/SUPABASE.md`
+- Added: `docs/VERIFICATION.md`
+- Added: `docs/WORKFLOW.md`
+- Added: `models/field_mapper.json`
+- Added: `README.md`
+- Added: `render.yaml`
+- Added: `requirements-gpu-lock.txt`
+- Added: `requirements-gpu.txt`
+- Added: `run.ps1`
+- Added: `scripts/benchmark.py`
+- Added: `scripts/build_architecture_pdf.py`
+- Added: `scripts/build_mapping_dataset.py`
+- Added: `scripts/changelog.py`
+- Added: `scripts/fetch_public_logs.py`
+- Added: `scripts/inspect_inputs.py`
+- Added: `scripts/install_supabase_cli.py`
+- Added: `scripts/remove_sample_data.py`
+- Added: `scripts/supabase.ps1`
+- Added: `scripts/train_field_mapper_gpu.py`
+- Added: `scripts/verify_cloud.py`
+- Added: `supabase/config.toml`
+- Added: `supabase/migrations/202609200001_traceweave_revisions.sql`
+- Added: `supabase/migrations/202609210001_hosted_workspaces.sql`
+- Added: `tests/test_adapters.py`
+- Added: `tests/test_cleanup.py`
+- Added: `tests/test_cloud.py`
+- Added: `tests/test_engine.py`
+- Added: `tests/test_hosted.py`
+- Added: `tests/test_learning.py`
+- Added: `tests/test_server.py`
+- Added: `traceweave/__init__.py`
+- Added: `traceweave/adapters.py`
+- Added: `traceweave/cloud.py`
+- Added: `traceweave/engine.py`
+- Added: `traceweave/fixtures.py`
+- Added: `traceweave/hosted.py`
+- Added: `traceweave/learning.py`
+- Added: `traceweave/server.py`
+- Added: `web/app.js`
+- Added: `web/index.html`
+- Added: `web/pipeline.css`
+- Added: `web/pipeline.html`
+- Added: `web/pipeline.js`
+- Added: `web/preload.js`
+- Added: `web/privacy.html`
+- Added: `web/style.css`
+- Added: `web/terms.html`
+
+## 2026-12-29T14:16:41.871444+00:00
+
+Development server started; automatic file-change tracking enabled
+
+- Modified: `web/pipeline.css`
+- Modified: `web/pipeline.html`
+- Modified: `web/pipeline.js`

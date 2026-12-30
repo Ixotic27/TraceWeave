@@ -3,6 +3,10 @@ import csv
 import re
 from datetime import datetime, timezone
 
+APP_MESSAGE_FIELDS = {"message", "msg", "error", "exception", "stack", "stack_trace", "stacktrace", "traceback", "err"}
+APP_CONTEXT_FIELDS = {"level", "severity", "logger", "service", "service_name", "trace_id", "request_id", "correlation_id", "environment", "env"}
+NETWORK_FIELDS = {"src", "srcip", "sourceip", "src_ip", "source_ip", "dst", "dstip", "destinationip", "dst_ip", "destination_ip", "action", "act", "verdict", "proto", "protocol", "srcport", "src_port", "dstport", "dst_port"}
+
 
 def pfsense_record(text):
     match = re.search(r"\bfilterlog(?:\[\d+\]:|\s+\d+\s+-\s+-)\s+(.*)$", text)
@@ -23,6 +27,9 @@ def pfsense_record(text):
 
 def profile_for(fmt, fields):
     profile = {"id":"generic/1","vendor":"Generic","event_class":"firewall_decision","required":["src_ip","dst_ip","action"],"mapping":{},"transforms":{},"warnings":[]}
+    if fmt == "Text":
+        profile.update(id="text/1",event_class="unclassified",required=[])
+        return profile
     if fmt == "pfSense filterlog":
         start = 18 if fields.get("csv/8") == "4" else 15
         proto = 15 if start == 18 else 13
@@ -55,6 +62,9 @@ def profile_for(fmt, fields):
             profile["transforms"]["eventtime"] = "fortigate-epoch/1"
         if "action" in fields and "action" not in mapping:
             profile["warnings"].append("The device action describes a session or device event; no allow/deny verdict was inferred.")
+    names = {part.lower() for key in fields for part in key.strip("/").split("/")}
+    if fmt != "Text" and names & APP_MESSAGE_FIELDS and not names & NETWORK_FIELDS and profile["id"] == "generic/1":
+        profile.update(id="application.log/1",vendor="Application",event_class="application_log",required=[],mapping={})
     return profile
 
 

@@ -101,7 +101,7 @@ class HostedTests(unittest.TestCase):
         engine = restore(json.loads(json.dumps(stored)))
         try:
             self.assertEqual(engine.db.execute('SELECT raw FROM events').fetchone()[0], data['text'].encode())
-            self.assertEqual(engine.export(), [])
+            self.assertEqual(engine.export(reviewed_only=True), [])
             self.assertEqual(snapshot(engine), stored)
         finally:
             engine.close()

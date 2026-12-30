@@ -92,6 +92,6 @@ class CloudTests(unittest.TestCase):
     def test_byte_integrity_failure_stops_send(self):
         self.reviewed()
         original_export = self.engine.export
-        self.engine.export = lambda: [{**r,'raw_sha256':'0'*64} for r in original_export()]
+        self.engine.export = lambda **kwargs: [{**r,'raw_sha256':'0'*64} for r in original_export(**kwargs)]
         with self.assertRaises(ValueError): self.cloud.sync(True)
         self.cloud.opener.open.assert_not_called()

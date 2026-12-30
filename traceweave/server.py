@@ -59,7 +59,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(self.engine.verify())
         if path == "/api/export":
             rows = self.engine.export()
-            return self.send(("\n".join(json.dumps(r) for r in rows) + ("\n" if rows else "")).encode(), content_type="application/x-ndjson", filename="traceweave-normalized.ndjson")
+            return self.send(("\n".join(json.dumps(r) for r in rows) + ("\n" if rows else "")).encode(), content_type="application/x-ndjson", filename="traceweave-records.ndjson")
         if path == "/api/history":
             try:
                 event_id = int(parse_qs(urlparse(self.path).query).get("id", ["0"])[0])

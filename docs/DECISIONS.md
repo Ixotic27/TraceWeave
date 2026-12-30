@@ -144,3 +144,18 @@ Compare-and-swap rejects concurrent stale writes, and persistent operation IDs
 allow clients to deduplicate recent retries. This is a bounded online workbench,
 not the future distributed streaming architecture. Local air-gapped mode remains
 available. The GPU-trained artifact runs CPU inference on the free host.
+
+## ADR-013 — Dynamic record exports with optional normalization
+
+Decision: export one `traceweave.record/1` NDJSON entry per ingested record. The
+`fields` object preserves extracted source keys and values; validated reviewed
+meanings are an optional `normalized` object. Unknown plain-text input is
+represented as a `message` field, while malformed and binary input is exported
+with its status and errors. Normal export omits raw text and base64 but retains
+the raw SHA-256. Cloud export remains reviewed-only and includes originals only
+after its existing explicit consent.
+
+Consequence: integrations can consume heterogeneous fields without forcing
+every source into a single schema, while still using the optional mapping and
+validation workflow. This does not claim that every proprietary or binary log
+format can be semantically parsed.

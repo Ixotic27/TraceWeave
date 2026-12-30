@@ -28,11 +28,56 @@ class EngineTests(unittest.TestCase):
                 self.assertEqual(row["status"], "normalized")
                 self.assertIn(row["canonical"]["action"], ("allow", "deny"))
 
-    # Ensures uploaded records never auto-approve without a human mapping decision.
+    # Ensures source fields export dynamically without being treated as reviewed mappings.
     def test_upload_never_auto_approves(self):
         row = self.engine.ingest(*SAMPLES[0])
         self.assertEqual(row["status"], "needs_mapping")
-        self.assertEqual(self.engine.export(), [])
+        exported = self.engine.export()
+        self.assertEqual(len(exported), 1)
+        self.assertEqual(exported[0]["status"], "needs_mapping")
+        self.assertEqual(exported[0]["fields"], row["fields"])
+        self.assertNotIn("raw_text", exported[0])
+        self.assertNotIn("raw_base64", exported[0])
+        self.assertNotIn("normalized", exported[0])
+
+    # Keeps arbitrary parsed fields and metadata in the default export, without raw bytes.
+    def test_export_preserves_dynamic_fields_without_originals(self):
+        row = self.engine.ingest("custom-device", b'{"device_metric":7,"nested":{"vendor_field":"value"}}')
+        exported = self.engine.export()[0]
+        self.assertEqual(exported["schema"], "traceweave.record/1")
+        self.assertEqual(exported["fields"], row["fields"])
+        self.assertEqual(exported["fields"]["/nested/vendor_field"], "value")
+        self.assertEqual(exported["raw_sha256"], row["raw_sha256"])
+        self.assertEqual(exported["status"], "needs_mapping")
+        self.assertNotIn("raw_text", exported)
+        self.assertNotIn("raw_base64", exported)
+
+    # Preserves unrecognized text as a dynamic message field instead of rejecting the input.
+    def test_unrecognized_text_exports_as_message(self):
+        row = self.engine.ingest("plain-text", b'kernel: service restarted')
+        self.assertEqual(row["format"], "Text")
+        self.assertEqual(row["status"], "parsed")
+        self.assertEqual(row["event_class"], "unclassified")
+        self.assertEqual(self.engine.export()[0]["fields"], {"message": "kernel: service restarted"})
+
+    # Makes an error explanation available in workspace results and the safe export.
+    def test_application_error_diagnosis_is_exported_without_original_log(self):
+        row = self.engine.ingest("node-api", b'{"level":"error","message":"Error: listen EADDRINUSE"}')
+        self.assertEqual(row["diagnosis"]["rule_id"], "port_in_use")
+        self.assertEqual(row["event_class"], "application_log")
+        self.assertEqual(row["status"], "parsed")
+        self.assertFalse(row["diagnosis"]["automated"])
+        exported = self.engine.export()[0]
+        self.assertEqual(exported["diagnosis"]["rule_id"], "port_in_use")
+        self.assertNotIn("raw_text", exported)
+        self.assertNotIn("raw_base64", exported)
+
+    # Prevents Python-only NaN and Infinity values from entering JSON-compatible output.
+    def test_nonstandard_json_constants_are_quarantined(self):
+        for raw, message in ((b'{"value":NaN}', "Invalid JSON constant"), (b'{"value":1e400}', "finite range")):
+            row = self.engine.ingest("invalid-json", raw)
+            self.assertEqual(row["status"], "quarantined")
+            self.assertTrue(any(message in error for error in row["errors"]))
 
     # Confirms raw byte preservation keeps CRLF and spacing intact for later verification.
     def test_raw_bytes_preserve_crlf_and_whitespace(self):
@@ -63,7 +108,9 @@ class EngineTests(unittest.TestCase):
         self.enroll()
         row = self.engine.ingest(*ADVERSARIAL[1])
         self.assertEqual(row["status"], "quarantined")
-        self.assertNotIn(row["id"], [r["id"] for r in self.engine.export()])
+        exported = next(r for r in self.engine.export() if r["id"] == row["id"])
+        self.assertEqual(exported["status"], "quarantined")
+        self.assertNotIn("normalized", exported)
 
     # Confirms unknown actions are rejected and never exported as valid normalized events.
     def test_unknown_action_cannot_reach_export(self):

@@ -71,18 +71,39 @@ class ServerTests(unittest.TestCase):
         row = next(r for r in state["events"] if r["source"] == "uploaded-firewall")
         self.assertEqual(row["status"],"needs_mapping")
         self.assertEqual(row["raw_text"],raw)
+        status, export = self.request("GET", "/api/export")
+        self.assertEqual(status,200)
+        pending = [json.loads(line) for line in export.splitlines()]
+        pending_row = next(item for item in pending if item["source"] == "uploaded-firewall")
+        self.assertEqual(pending_row["fields"],row["fields"])
+        self.assertEqual(pending_row["status"],"needs_mapping")
+        self.assertNotIn("raw_text",pending_row)
+        self.assertNotIn("raw_base64",pending_row)
         status, body = self.request("POST", "/api/approve", {"source":row["source"],"fingerprint":row["fingerprint"],"mapping":row["suggested_mapping"]})
         self.assertEqual(status,200)
         self.assertEqual(json.loads(body)["normalized"],1)
         status, export = self.request("GET", "/api/export")
         self.assertEqual(status,200)
-        self.assertTrue(all(json.loads(line)["status"] == "normalized" for line in export.splitlines()))
-        self.assertTrue(any(json.loads(line)["source"] == "uploaded-firewall" for line in export.splitlines()))
+        exported = [json.loads(line) for line in export.splitlines()]
+        self.assertTrue(any(item["status"] == "normalized" and item["source"] == "uploaded-firewall" for item in exported))
+        self.assertTrue(all("raw_text" not in item and "raw_base64" not in item for item in exported))
         self.request("POST", "/api/ingest", {"source":"uploaded-firewall","text":raw.replace('192.0.2.31','192.0.2.33')})
         _, body = self.request("GET", "/api/state")
         rows = [r for r in json.loads(body)["events"] if r["source"] == "uploaded-firewall"]
         self.assertEqual(len(rows),2)
         self.assertTrue(all(r["status"] == "normalized" for r in rows))
+
+    def test_application_error_diagnosis_is_available_through_api(self):
+        raw = '{"level":"error","message":"Error: listen EADDRINUSE"}'
+        status, body = self.request("POST", "/api/ingest", {"source":"node-api","text":raw,"record_mode":"single"})
+        self.assertEqual(status,200)
+        _, body = self.request("GET", "/api/state")
+        row = next(r for r in json.loads(body)["events"] if r["source"] == "node-api")
+        self.assertEqual(row["diagnosis"]["rule_id"], "port_in_use")
+        _, body = self.request("GET", "/api/export")
+        exported = next(json.loads(line) for line in body.splitlines() if json.loads(line)["source"] == "node-api")
+        self.assertEqual(exported["diagnosis"]["rule_id"], "port_in_use")
+        self.assertNotIn("raw_text", exported)
 
     # Confirms demo and benchmark data are not exposed via server endpoints.
     def test_samples_are_not_exposed(self):
