@@ -9,7 +9,7 @@ import uuid
 from collections import OrderedDict
 from unittest.mock import MagicMock, Mock, patch
 
-from traceweave.hosted import COOKIE, HostedHandler, HostedServer, RemoteError, Store, restore, snapshot
+from traceweave.hosted import COOKIE, HostedHandler, HostedServer, OperationalMetrics, RemoteError, Store, restore, snapshot
 
 
 class MemoryStore:
@@ -56,6 +56,7 @@ class HostedTests(unittest.TestCase):
         self.server.public_host = 'traceweave.onrender.com'
         self.server.origin = 'https://traceweave.onrender.com'
         self.server.github_pages_origin = 'https://ixotic27.github.io'
+        self.server.metrics_token = 'test-metrics-secret'
         self.server.store = MemoryStore()
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -120,6 +121,7 @@ class HostedTests(unittest.TestCase):
 
     def test_store_readiness_checks_both_services_and_caches_result(self):
         store = Store('https://' + 'a' * 20 + '.supabase.co', 'sb_publishable_test')
+        store.metrics = OperationalMetrics()
         response = MagicMock()
         response.__enter__.return_value = response
         opener = MagicMock()
@@ -136,9 +138,13 @@ class HostedTests(unittest.TestCase):
             store.url + '/rest/v1/',
         ])
         self.assertTrue(all(call.kwargs['timeout'] == 2 for call in opener.open.call_args_list))
+        dependencies = store.metrics.snapshot()['dependencies']
+        self.assertEqual(dependencies['supabase_auth']['requests'], 1)
+        self.assertEqual(dependencies['supabase_rest']['requests'], 1)
 
     def test_store_readiness_reports_upstream_unavailable_without_details(self):
         store = Store('https://' + 'a' * 20 + '.supabase.co', 'sb_publishable_test')
+        store.metrics = OperationalMetrics()
         opener = MagicMock()
         opener.open.side_effect = urllib.error.URLError('private upstream detail')
 
@@ -147,6 +153,29 @@ class HostedTests(unittest.TestCase):
             self.assertFalse(store.check_readiness())
 
         self.assertEqual(opener.open.call_count, 1)
+        self.assertEqual(
+            store.metrics.snapshot()['dependencies']['supabase_auth']['unavailable'],
+            1,
+        )
+
+    def test_metrics_endpoint_requires_secret_and_returns_aggregates(self):
+        self.assertEqual(self.call('/healthz', user=None)[0], 200)
+        denied = self.call('/internal/metrics', user=None)
+        self.assertEqual(denied[0], 401)
+
+        response = self.raw_request('/internal/metrics', {
+            'Host': self.server.public_host,
+            'Authorization': 'Bearer test-metrics-secret',
+        })
+        self.assertEqual(response[0], 200)
+        metrics = json.loads(response[1])
+        health = next(
+            item for item in metrics['requests']
+            if item['route'] == 'healthz' and item['status_class'] == '2xx'
+        )
+        self.assertGreaterEqual(health['count'], 1)
+        self.assertIn('process_memory_bytes', metrics)
+        self.assertNotIn('test-metrics-secret', response[1].decode())
 
     # Checks that unauthenticated users and invalid origins are denied by the hosted API.
     def test_auth_and_origin_boundaries(self):
@@ -175,6 +204,52 @@ class HostedTests(unittest.TestCase):
             self.assertEqual(engine.db.execute('SELECT raw FROM events').fetchone()[0], data['text'].encode())
             self.assertEqual(engine.export(reviewed_only=True), [])
             self.assertEqual(snapshot(engine), stored)
+        finally:
+            engine.close()
+
+    def test_recovery_snapshot_restores_review_history_and_original_bytes(self):
+        engine = restore({})
+        raw = b'src=192.0.2.31 dst=198.51.100.32 action=deny\r\n'
+        try:
+            first = engine.ingest('recovery-drill', raw)
+            result = engine.approve(
+                first['source'],
+                first['fingerprint'],
+                first['suggested_mapping'],
+            )
+            self.assertEqual(result['normalized'], 1)
+            with engine.db:
+                engine.db.execute(
+                    'INSERT INTO operations VALUES(?,?,?)',
+                    ('recovery-operation', 'request-hash', '{"ok":true}'),
+                )
+
+            saved = json.loads(json.dumps(snapshot(engine)))
+            restored = restore(saved)
+            try:
+                self.assertEqual(snapshot(restored), saved)
+                recovered = restored.latest()[0]
+                self.assertEqual(recovered['status'], 'normalized')
+                self.assertEqual(recovered['revision'], 2)
+                self.assertEqual(restored.history(recovered['id'])[0]['revision'], 1)
+                self.assertEqual(
+                    restored.db.execute(
+                        'SELECT raw FROM events WHERE id=?',
+                        (recovered['id'],),
+                    ).fetchone()[0],
+                    raw,
+                )
+                self.assertEqual(restored.verify()['failed'], [])
+                self.assertEqual(
+                    restored.db.execute('SELECT COUNT(*) FROM audit').fetchone()[0],
+                    1,
+                )
+                self.assertEqual(
+                    restored.db.execute('SELECT COUNT(*) FROM operations').fetchone()[0],
+                    1,
+                )
+            finally:
+                restored.close()
         finally:
             engine.close()
 

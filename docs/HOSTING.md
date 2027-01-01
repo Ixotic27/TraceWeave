@@ -66,6 +66,78 @@ unavailable. The readiness response does not expose credentials or workspace
 data. Render continues to use `/healthz` so a temporary Supabase outage does not
 cause application restarts; external uptime monitoring can check `/readyz`.
 
+Hosted requests also emit structured JSON access logs with route labels, status
+class, and duration; request bodies, source IPs, and account identifiers are
+excluded. Dependency availability and latency, uptime, and Linux process RSS
+are aggregated in memory and reset on restart. `/internal/metrics` returns
+these aggregates only when `TRACEWEAVE_METRICS_TOKEN` is configured and supplied
+as a Bearer token. Generate a unique secret for this setting; without it the
+endpoint remains disabled. Metrics are operational aids, not durable
+time-series monitoring or alerts.
+
+## External uptime alerts
+
+Configure an independent HTTP monitoring provider against the public Render
+hostname. Use separate monitors so process failures and dependency failures are
+distinguishable:
+
+| Monitor | Request | Healthy response | What it detects |
+| --- | --- | --- | --- |
+| Process liveness | `GET https://traceweave.onrender.com/healthz` | HTTP 200 and `{"status":"ok"}` | The hosted process can answer requests |
+| Dependency readiness | `GET https://traceweave.onrender.com/readyz` | HTTP 200 and `{"status":"ready"}` | Supabase Auth and REST endpoints respond |
+
+Start with a 10-second request timeout, alert after two or three consecutive
+failures, and send recovery notifications after the monitor sees successful
+checks again. Route alerts to an actively monitored email address; test the
+provider's notification path before relying on it. Both probes are intentionally
+unauthenticated and return no workspace data. Do not put the metrics bearer
+token in an uptime monitor; `/internal/metrics` is not a health probe.
+
+The Render Free plan sleeps when idle. Frequent monitoring requests can keep it
+awake, while checks during a cold start can time out. If keeping the free
+service asleep is preferred, use a longer interval and a grace period suitable
+for cold starts. These probes do not provide historical dashboards, alert
+delivery guarantees, or backup monitoring; those depend on the selected
+provider and its plan. Render remains configured to use `/healthz` as its
+health-check path so a temporary Supabase outage does not trigger restarts.
+
+## Recovery and restore drill
+
+Hosted workspace snapshots include original bytes, result revisions, contracts,
+audit activity, and idempotency receipts. The application can reconstruct a
+workspace from a saved snapshot, and the test suite verifies that round trip.
+This is restart recovery from the existing Supabase row, **not an independent
+backup**. The normal NDJSON export is not restorable: it omits raw bytes and
+workspace history. Render's disk is ephemeral, and the current Free Supabase
+setup does not provide a separate application-managed backup or restore path.
+Until one is configured and tested, assume loss of the Supabase project can mean
+loss of hosted workspaces.
+
+Before relying on hosted data, select a backup mechanism and define its recovery
+point and recovery time objectives. Verify current Supabase plan capabilities;
+if they do not meet those objectives, upgrade or build a separately secured
+workspace backup/restore feature. Do not treat an ordinary record export as a
+full workspace backup.
+
+Safe pre-production drill (use a disposable test account and synthetic logs):
+
+1. Upload a synthetic record, approve its field mapping, and confirm the
+   original-content check succeeds.
+2. Restart or redeploy the hosted service without deleting the Supabase
+   workspace.
+3. Sign back in and confirm the record, normalized revision, mapping contract,
+   audit entry, processing history, and original-byte download are present.
+4. Run the original-content verification again and check `/healthz` and
+   `/readyz`.
+5. Record the elapsed recovery time and any missing state. Do not use the
+   destructive workspace-delete action as a restore test.
+
+This drill verifies application restart recovery only. A real database restore
+must be exercised separately using the selected backup provider's documented
+procedure, ideally in a staging project. After that restore, restart the app to
+clear its in-memory cache, check readiness, and repeat the data-integrity
+validation before reopening access.
+
 ## Free-service limits
 
 - 1,000 logs per workspace; 2 MB per upload; 8 MB of complete workspace history.
