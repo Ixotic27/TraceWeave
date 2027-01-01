@@ -11,6 +11,7 @@ import json
 import math
 import re
 import sqlite3
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -75,12 +76,23 @@ def flatten(value, prefix=""):
     return result
 
 
-def parse_record(raw):
-    text = raw.decode("utf-8", errors="strict").strip()
-    if not text:
+def parse_record(raw, parse_context=None):
+    decoded = raw.decode("utf-8-sig", errors="strict")
+    if not decoded.strip():
         raise ValueError("Empty record retained as raw evidence")
     if len(raw) > 65536:
         raise ValueError("Record exceeds 64 KiB parser limit")
+    if parse_context is not None:
+        if not isinstance(parse_context, dict) or parse_context.get("format") != "CSV":
+            raise ValueError("Invalid CSV parsing context")
+        header = parse_context.get("header")
+        if not isinstance(header, list) or not header or not all(isinstance(key, str) for key in header):
+            raise ValueError("Invalid CSV parsing context")
+        rows = list(csv.reader(io.StringIO(decoded, newline=""), strict=True))
+        if len(rows) != 1 or len(rows[0]) != len(header):
+            raise ValueError("CSV record does not match its header")
+        return "CSV", pairs_unique(zip(header, rows[0]))
+    text = decoded.strip()
     if "filterlog" in text:
         parsed = pfsense_record(text)
         if parsed:
@@ -89,7 +101,7 @@ def parse_record(raw):
         fields = flatten(json.loads(text, object_pairs_hook=pairs_unique, parse_constant=reject_json_constant, parse_float=parse_json_float))
         return "JSON", fields
     if text.startswith("<") and not re.match(r"^<\d{1,3}>", text):
-        if "<!" in text:
+        if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", text):
             raise ValueError("XML declarations with entities or DTD are unsupported")
         root = ET.fromstring(text)
         if any(list(child) or child.attrib for child in root) or root.attrib:
@@ -229,29 +241,65 @@ class Engine:
     def close(self):
         self.db.close()
 
+    def clear(self):
+        workspace_id = None
+        with self.db:
+            tables = {
+                row[0] for row in self.db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            for table in ("results", "events", "contracts", "audit", "operations", "cloud_receipts"):
+                if table in tables:
+                    self.db.execute(f"DELETE FROM {table}")
+            if "cloud_settings" in tables:
+                workspace_id = str(uuid.uuid4())
+                self.db.execute(
+                    "UPDATE cloud_settings SET value=? WHERE key='workspace_id'",
+                    (workspace_id,),
+                )
+        return workspace_id
+
     def audit(self, action, details):
         self.db.execute("INSERT INTO audit(at,action,details) VALUES(?,?,?)", (now(), action, json.dumps(details)))
 
     def ingest(self, source, raw):
+        return self.ingest_many(source, (raw,))[0]
+
+    def ingest_many(self, source, records, parse_context=None):
         if not isinstance(source, str) or not source.strip() or len(source) > 100:
             raise ValueError("Source must be 1..100 characters")
-        if len(raw) > 262144:
+        records = list(records)
+        if not records:
+            raise ValueError("At least one record is required")
+        if any(not isinstance(raw, (bytes, bytearray, memoryview)) for raw in records):
+            raise TypeError("Records must be bytes-like")
+        records = [bytes(raw) for raw in records]
+        if any(len(raw) > 262144 for raw in records):
             raise ValueError("Record exceeds 256 KiB raw-storage limit")
+        results = []
         with self.db:
-            cur = self.db.execute("INSERT INTO events(source,raw,sha256,created) VALUES(?,?,?,?)", (source, raw, digest(raw), now()))
-            return self.process(cur.lastrowid)
+            for raw in records:
+                cur = self.db.execute("INSERT INTO events(source,raw,sha256,created) VALUES(?,?,?,?)", (source, raw, digest(raw), now()))
+                if parse_context is None:
+                    results.append(self.process(cur.lastrowid))
+                else:
+                    results.append(self.process(cur.lastrowid, parse_context))
+        return results
 
-    def process(self, event_id):
+    def process(self, event_id, parse_context=None):
         row = self.db.execute("SELECT * FROM events WHERE id=?", (event_id,)).fetchone()
         raw = bytes(row["raw"])
         revision = self.db.execute("SELECT COUNT(*) FROM results WHERE event_id=?", (event_id,)).fetchone()[0] + 1
         result = {"id": event_id, "revision": revision, "source": row["source"], "raw_sha256": row["sha256"], "raw_base64": base64.b64encode(raw).decode(), "raw_text": raw.decode("utf-8", errors="replace"), "schema": "traceweave.network/0.1", "status": "quarantined", "format": "Unknown", "fingerprint": "", "fields": {}, "canonical": {}, "lineage": {}, "unmapped": {}, "errors": [], "suggested_mapping": {}, "contract_version": None, "diagnosis": None}
+        if parse_context is not None:
+            result["parse_context"] = parse_context
         if digest(raw) != row["sha256"]:
             result["errors"] = ["Raw evidence hash mismatch"]
         else:
             result["diagnosis"] = diagnose(raw)
             try:
-                fmt, fields = parse_record(raw)
+                fmt, fields = parse_record(raw, parse_context)
                 profile = profile_for(fmt, fields)
                 fp = fingerprint(fmt if profile["id"] == "generic/1" else fmt + ":" + profile["id"] + ":" + profile["event_class"], fields)
                 proposed = suggest(fields) if profile["id"] == "generic/1" else profile["mapping"]
@@ -305,7 +353,7 @@ class Engine:
             self.db.execute("UPDATE contracts SET active=0 WHERE source=? AND fingerprint=?", (source, fp))
             self.db.execute("INSERT INTO contracts VALUES(?,?,?,?,1)", (source, fp, version, json.dumps(mapping, sort_keys=True)))
             self.audit("mapping_approved", {"source": source, "fingerprint": fp, "version": version, "mapping": mapping, "validation": checks})
-            replayed = [self.process(r["id"]) for r in rows]
+            replayed = [self.process(r["id"], r.get("parse_context")) for r in rows]
         return {"version": version, "validation": checks, "replayed": len(replayed), "normalized": sum(r["status"] == "normalized" for r in replayed)}
 
     def rollback(self, source, fp):
@@ -320,7 +368,7 @@ class Engine:
             self.audit("mapping_rollback", {"source": source, "fingerprint": fp, "version": previous["version"]})
             rows = [r for r in self.latest() if r["source"] == source and r["fingerprint"] == fp]
             for row in rows:
-                self.process(row["id"])
+                self.process(row["id"], row.get("parse_context"))
         return {"version": previous["version"], "replayed": len(rows)}
 
     def latest(self):
@@ -334,7 +382,28 @@ class Engine:
         return rows
 
     def history(self, event_id):
-        return [json.loads(r[0]) for r in self.db.execute("SELECT payload FROM results WHERE event_id=? ORDER BY revision", (event_id,))]
+        rows = []
+        for stored in self.db.execute("SELECT payload FROM results WHERE event_id=? ORDER BY revision", (event_id,)):
+            payload = json.loads(stored[0])
+            payload.pop("raw_text", None)
+            payload.pop("raw_base64", None)
+            rows.append(payload)
+        return rows
+
+    def detail(self, event_id):
+        stored = self.db.execute("""
+            SELECT r.payload
+            FROM results r
+            JOIN (SELECT event_id, MAX(id) id FROM results GROUP BY event_id) latest
+              ON r.id = latest.id
+            WHERE r.event_id=?
+        """, (event_id,)).fetchone()
+        if stored is None:
+            return None
+        payload = json.loads(stored[0])
+        if not payload.get("raw_text", "").strip():
+            return None
+        return payload
 
     def verify(self):
         rows = self.db.execute("SELECT id,raw,sha256 FROM events").fetchall()
@@ -343,11 +412,19 @@ class Engine:
         return {"records": len(meaningful), "verified": len(meaningful) - len(failed), "failed": failed, "scope": "Local byte integrity, not proof of origin or tamper-proof storage"}
 
     def export(self, include_originals=False, reviewed_only=False):
-        rows = self.latest()
-        if reviewed_only:
-            rows = [row for row in rows if row["status"] == "normalized"]
-        exported = []
-        for row in rows:
+        return list(self.export_rows(include_originals=include_originals, reviewed_only=reviewed_only))
+
+    def export_rows(self, include_originals=False, reviewed_only=False):
+        for stored in self.db.execute(
+            "SELECT r.payload FROM results r "
+            "JOIN (SELECT event_id,MAX(id) id FROM results GROUP BY event_id) x ON r.id=x.id "
+            "ORDER BY r.event_id"
+        ):
+            row = json.loads(stored[0])
+            if not row.get("raw_text", "").strip():
+                continue
+            if reviewed_only and row["status"] != "normalized":
+                continue
             record = {
                 "schema": "traceweave.record/1",
                 "id": row["id"],
@@ -375,10 +452,97 @@ class Engine:
             if include_originals:
                 record["raw_text"] = row["raw_text"]
                 record["raw_base64"] = row["raw_base64"]
-            exported.append(record)
-        return exported
+            yield record
 
-    def state(self):
-        rows = self.latest()
-        raw_bytes = sum(len(base64.b64decode(row["raw_base64"])) for row in rows)
-        return {"events": rows, "counts": {s: sum(r["status"] == s for r in rows) for s in ("normalized", "needs_mapping", "drift", "parsed", "quarantined")}, "raw_bytes": raw_bytes, "audit": [dict(r) for r in self.db.execute("SELECT * FROM audit ORDER BY id DESC LIMIT 30")], "contracts": [dict(r) for r in self.db.execute("SELECT * FROM contracts ORDER BY source,version")], "targets": TARGETS}
+    def state(self, offset=0, limit=None, source=None, status=None, query=None):
+        if type(offset) is not int or offset < 0:
+            raise ValueError("Invalid pagination offset")
+        if limit is not None:
+            if type(limit) is not int or limit < 1 or limit > 100:
+                raise ValueError("Limit must be between 1 and 100")
+        if source is not None and not isinstance(source, str):
+            raise ValueError("Invalid source filter")
+        if status is not None and not isinstance(status, str):
+            raise ValueError("Invalid status filter")
+        if query is not None and not isinstance(query, str):
+            raise ValueError("Invalid search query")
+
+        source_filter = source.strip() if source is not None else ""
+        status_filter = status.strip() if status is not None else ""
+        query_filter = query.strip().lower() if query is not None else ""
+        summaries = []
+        counts = {name: 0 for name in ("normalized", "needs_mapping", "drift", "parsed", "quarantined")}
+        source_stats = {}
+        total = 0
+        for stored in self.db.execute(
+            "SELECT r.payload FROM results r "
+            "JOIN (SELECT event_id,MAX(id) id FROM results GROUP BY event_id) x ON r.id=x.id "
+            "ORDER BY r.event_id DESC"
+        ):
+            row = json.loads(stored[0])
+            if not row.get("raw_text", "").strip():
+                continue
+
+            if row["status"] in counts:
+                counts[row["status"]] += 1
+
+            source_name = row["source"]
+            stat = source_stats.setdefault(source_name, {
+                "name": source_name,
+                "count": 0,
+                "normalized": 0,
+                "review": 0,
+                "formats": set(),
+            })
+            stat["count"] += 1
+            stat["formats"].add(row["format"])
+            if row["status"] == "normalized":
+                stat["normalized"] += 1
+            if row["status"] in ("needs_mapping", "drift"):
+                stat["review"] += 1
+
+            if source_filter and row["source"] != source_filter:
+                continue
+            if status_filter:
+                if status_filter == "review":
+                    if row["status"] not in ("needs_mapping", "drift"):
+                        continue
+                elif row["status"] != status_filter:
+                    continue
+            if query_filter:
+                searchable = " ".join((row["source"], row["format"], json.dumps(row["fields"]), json.dumps(row["canonical"]))).lower()
+                if query_filter not in searchable:
+                    continue
+
+            if total >= offset and (limit is None or len(summaries) < limit):
+                summary = dict(row)
+                summary.pop("raw_text", None)
+                summary.pop("raw_base64", None)
+                summaries.append(summary)
+            total += 1
+
+        for stat in source_stats.values():
+            stat["formats"] = sorted(stat["formats"])
+
+        raw_bytes = self.db.execute(
+            "SELECT COALESCE(SUM(length(raw)),0) FROM events"
+        ).fetchone()[0]
+        review = counts["needs_mapping"] + counts["drift"]
+        counts["review"] = review
+        page_count = total if limit is None else (limit)
+        return {
+            "events": summaries,
+            "counts": counts,
+            "raw_bytes": raw_bytes,
+            "audit": [dict(r) for r in self.db.execute("SELECT * FROM audit ORDER BY id DESC LIMIT 30")],
+            "contracts": [dict(r) for r in self.db.execute("SELECT * FROM contracts ORDER BY source,version")],
+            "targets": TARGETS,
+            "sources": [source_stats[name] for name in sorted(source_stats)],
+            "pagination": {
+                "offset": offset,
+                "limit": limit,
+                "returned": len(summaries),
+                "total": total,
+                "page_count": page_count,
+            },
+        }

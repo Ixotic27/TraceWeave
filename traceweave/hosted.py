@@ -11,6 +11,7 @@ import os
 import re
 import sqlite3
 import threading
+import time
 import urllib.error
 import urllib.request
 from collections import OrderedDict
@@ -50,13 +51,41 @@ class Store:
         self.url, self.key = url, public_key
         self.cache = OrderedDict()
         self.lock = threading.Lock()
+        self.readiness_lock = threading.Lock()
+        self.readiness_checked_at = 0.0
+        self.readiness_result = None
+
+    def _probe(self, path):
+        request = urllib.request.Request(
+            self.url + path,
+            headers={"apikey": self.key, "Accept": "application/json"},
+        )
+        try:
+            with urllib.request.build_opener(NoRedirect()).open(request, timeout=2) as response:
+                response.read(2048)
+            return True
+        except (urllib.error.URLError, TimeoutError, OSError):
+            return False
+
+    def check_readiness(self):
+        with self.readiness_lock:
+            now = time.monotonic()
+            if self.readiness_result is not None and now - self.readiness_checked_at < 15:
+                return self.readiness_result
+            self.readiness_result = (
+                self._probe("/auth/v1/health")
+                and self._probe("/rest/v1/")
+            )
+            self.readiness_checked_at = now
+            return self.readiness_result
 
     def request(self, path, token=None, body=None, method=None):
         headers = {"apikey": self.key, "Content-Type": "application/json"}
         if token:
             headers["Authorization"] = "Bearer " + token
+        encoded_body = None if body is None else (body if isinstance(body, bytes) else json.dumps(body).encode())
         req = urllib.request.Request(self.url + path, headers=headers,
-            data=None if body is None else json.dumps(body).encode(), method=method)
+            data=encoded_body, method=method)
         try:
             with urllib.request.build_opener(NoRedirect()).open(req, timeout=20) as response:
                 raw = response.read(MAX_SNAPSHOT * 2 + 1)
@@ -84,7 +113,10 @@ class Store:
             cached = self.cache.get(owner)
             if cached and cached[0] == revision:
                 self.cache.move_to_end(owner)
-                return revision, json.loads(cached[1])
+                snapshot_data = cached[1]
+                if isinstance(snapshot_data, str):
+                    snapshot_data = json.loads(snapshot_data)
+                return revision, snapshot_data
         if not revision:
             return 0, {}
         rows = self.request("/rest/v1/traceweave_workspaces?select=revision,snapshot&limit=1", token)
@@ -95,19 +127,42 @@ class Store:
         return row["revision"], row["snapshot"]
 
     def remember(self, owner, revision, snapshot):
-        encoded = json.dumps(snapshot)
         with self.lock:
-            self.cache[owner] = (revision, encoded)
+            self.cache[owner] = (revision, snapshot)
             self.cache.move_to_end(owner)
-            while sum(len(value[1]) for value in self.cache.values()) > 16 * 1024 * 1024 or len(self.cache) > 16:
+            while len(self.cache) > 8:
+                self.cache.popitem(last=False)
+            while self.cache:
+                cached_bytes = sum(
+                    len(json.dumps(value[1], separators=(",", ":")).encode("utf-8"))
+                    if isinstance(value[1], dict)
+                    else len(str(value[1]).encode("utf-8"))
+                    for value in self.cache.values()
+                )
+                if cached_bytes <= 8 * 1024 * 1024:
+                    break
                 self.cache.popitem(last=False)
 
     def save(self, token, owner, revision, snapshot):
-        if len(json.dumps(snapshot).encode()) > MAX_SNAPSHOT:
+        snapshot_bytes = json.dumps(snapshot, separators=(",", ":")).encode("utf-8")
+        if len(snapshot_bytes) > MAX_SNAPSHOT:
             raise RemoteError("Workspace is full (8 MB including originals and review history). Export your records before adding more.", 413)
-        next_revision = self.request("/rest/v1/rpc/traceweave_save", token,
-            {"expected_revision": revision, "new_snapshot": snapshot})
+        request_body = (
+            b'{"expected_revision":' + str(revision).encode("ascii")
+            + b',"new_snapshot":' + snapshot_bytes + b"}"
+        )
+        next_revision = self.request("/rest/v1/rpc/traceweave_save", token, request_body)
         self.remember(owner, next_revision, snapshot)
+
+    def delete(self, token, owner, revision):
+        if type(revision) is not int or revision < 0:
+            raise ValueError("Workspace revision is invalid")
+        deleted = self.request("/rest/v1/rpc/traceweave_delete", token,
+            {"expected_revision": revision})
+        if deleted is not True:
+            raise RemoteError("Workspace deletion was not confirmed by storage.")
+        with self.lock:
+            self.cache.pop(owner, None)
 
 
 def restore(snapshot):
@@ -161,8 +216,6 @@ class HostedHandler(Handler):
             return True
         gh = getattr(self.server, "github_pages_origin", None)
         if gh and origin == gh:
-            return True
-        if re.fullmatch(r"https://[a-zA-Z0-9-]+\.github\.io", origin):
             return True
         return False
 
@@ -275,6 +328,12 @@ class HostedHandler(Handler):
             # Render probes contain no account information and do not need an origin.
             if path == "/healthz" and not mutation:
                 return self.send({"status": "ok"})
+            if path == "/readyz" and not mutation:
+                ready = self.server.store.check_readiness()
+                return self.send(
+                    {"status": "ready" if ready else "not_ready"},
+                    200 if ready else 503,
+                )
             if not self.local_request():
                 return self.send({"error": "This request must come from the TraceWeave website."}, 403)
             if not mutation and path in ("/", "/app.js", "/preload.js", "/style.css", "/privacy.html", "/terms.html") and not (path == "/" and parse_qs(urlparse(self.path).query).get("code")):
@@ -312,7 +371,8 @@ class HostedHandler(Handler):
                             return_url = target
                     except Exception:
                         pass
-                if not state or not verifier or (query.get("state") and state.value != query["state"][0]) or not query.get("code"):
+                callback_state = query.get("state", [])
+                if not state or not verifier or len(callback_state) != 1 or state.value != callback_state[0] or not query.get("code"):
                     error_target = "/?auth_error=oauth"
                     if return_url != "/":
                         sep = "&" if "?" in return_url else "?"
@@ -386,7 +446,7 @@ class HostedHandler(Handler):
                     "mode": "All workspace data is saved automatically to your private Supabase workspace."})
             if path == "/api/model" and not mutation:
                 return super().do_GET()
-            allowed = {"/api/ingest", "/api/approve", "/api/rollback"} if mutation else {"/api/state", "/api/verify", "/api/export", "/api/history"}
+            allowed = {"/api/ingest", "/api/approve", "/api/rollback", "/api/workspace/delete"} if mutation else {"/api/state", "/api/verify", "/api/export", "/api/history", "/api/detail"}
             if path not in allowed:
                 return self.send({"error": "Not found"}, 404)
             body = None
@@ -410,6 +470,9 @@ class HostedHandler(Handler):
                 self.capture = False
                 data, status, kwargs = self.captured
                 if status == 200:
+                    if path == "/api/workspace/delete":
+                        self.server.store.delete(token, user["id"], revision)
+                        return self.send(data, status, **kwargs)
                     if len(self.engine.latest()) > 1000:
                         raise RemoteError("Online workspace limit: 1,000 logs. This upload was not saved.", 413)
                     with self.engine.db:

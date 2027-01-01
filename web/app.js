@@ -32,6 +32,7 @@ function setConnection(ok) {
   $('#verify').disabled = !ok || !state.events.length;
   $('#export').disabled = !ok || !state.events.length;
   $('#import-submit').disabled = !ok || importing;
+  $('#delete-workspace').disabled = !ok || importing;
   if ($('#approve')) $('#approve').disabled = !ok;
   if ($('#rollback')) $('#rollback').disabled = !ok;
 }
@@ -66,7 +67,14 @@ async function refresh() {
   if (hosted && !authenticated) return;
   if (refreshing) return refreshing;
   refreshing = (async () => {
-    const next = await api('/api/state');
+    const params = new URLSearchParams({
+      offset: String((page - 1) * pageSize),
+      limit: String(pageSize),
+      status: filter === 'all' ? '' : filter,
+      source: $('#source-filter').value,
+      q: $('#search').value.trim(),
+    });
+    const next = await api(`/api/state?${params}`);
     if (!Array.isArray(next.events) || !next.counts) throw new Error('Unexpected workspace response.');
     state = next; loaded = true;
     const nextSignature = JSON.stringify([next.events.map(row => [row.id,row.revision]), next.contracts, next.audit]);
@@ -81,18 +89,19 @@ async function refresh() {
 }
 function renderWorkspace() {
   const review = state.counts.needs_mapping + state.counts.drift;
-  $('#total').textContent = number(state.events.length);
-  $('#nav-count').textContent = number(state.events.length);
-  $('#event-count').textContent = number(state.events.length);
+  const total = state.pagination?.total ?? state.events.length;
+  $('#total').textContent = number(total);
+  $('#nav-count').textContent = number(total);
+  $('#event-count').textContent = number(total);
   $('#normalized').textContent = number(state.counts.normalized);
   $('#review').textContent = number(review);
   $('#quarantined').textContent = number(state.counts.quarantined);
   $('#bytes').textContent = `${sizeText(state.raw_bytes)} of originals saved`;
-  $('#getting-started').hidden = state.events.length > 0;
+  $('#getting-started').hidden = total > 0;
   $('#review-banner').hidden = !review;
   $('#review-summary').textContent = `${countText(review)} ${review === 1 ? 'needs' : 'need'} a quick review`;
-  $('#list-caption').textContent = state.events.length ? 'Newest first. Open a log to see its details or review its fields.' : 'Only the logs you add appear here.';
-  const sources = [...new Set(state.events.map(row => row.source))].sort();
+  $('#list-caption').textContent = total ? 'Newest first. Open a log to see its details or review its fields.' : 'Only the logs you add appear here.';
+  const sources = (state.sources || []).map(item => item.name).sort();
   const source = $('#source-filter').value;
   $('#source-filter').innerHTML = '<option value="">All sources</option>' + sources.map(name => `<option value="${esc(name)}">${esc(name)}</option>`).join('');
   $('#source-filter').value = sources.includes(source) ? source : '';
@@ -100,35 +109,34 @@ function renderWorkspace() {
   renderEvents(); renderSources(); renderActivity();
 }
 function renderEvents() {
-  const query = $('#search').value.trim().toLowerCase();
-  const source = $('#source-filter').value;
-  const rows = state.events.filter(row => (filter === 'all' || (filter === 'review' ? isReview(row) : row.status === filter)) && (!source || row.source === source) && (!query || `${row.source} ${row.raw_text} ${JSON.stringify(row.canonical)}`.toLowerCase().includes(query))).reverse();
-  const pages = Math.max(1, Math.ceil(rows.length / pageSize));
+  const rows = state.events;
+  const pages = Math.max(1, Math.ceil((state.pagination?.total ?? rows.length) / pageSize));
   page = Math.min(page, pages);
-  const visible = rows.slice((page - 1) * pageSize, page * pageSize);
+  const visible = rows;
   $('#events-body').innerHTML = visible.map(row => `<tr><td><button class="event-button" data-inspect="${row.id}"><strong>${esc(row.source)}</strong><small>Log #${row.id}</small></button></td><td class="connection-cell"><span>${esc(row.canonical.src_ip || 'Not identified')}</span><span class="connection-arrow">→</span><span>${esc(row.canonical.dst_ip || 'Not identified')}</span>${row.status !== 'normalized' && Object.keys(row.canonical).length ? '<small>Suggested · not yet validated</small>' : ''}</td><td>${row.canonical.action ? `<span class="action-label ${row.canonical.action === 'allow' ? 'allow' : 'deny'}">${row.canonical.action === 'allow' ? 'Allow' : 'Deny'}</span>` : '<span class="muted">—</span>'}</td><td><span class="format-label">${esc(row.format)}</span></td><td><span class="status ${row.status}">${labels[row.status]}</span></td><td><button class="icon-button" data-inspect="${row.id}" aria-label="Open log ${row.id}">→</button></td></tr>`).join('');
   $('#table-wrap').hidden = !rows.length;
   $('#empty').hidden = !!rows.length;
-  const hasData = state.events.length > 0;
+  const hasData = (state.pagination?.total ?? state.events.length) > 0;
   $('#empty-title').textContent = hasData ? 'No logs match these filters' : 'Start with your first log file';
   $('#empty-description').textContent = hasData ? 'Try a different search, source, or status to find your logs.' : 'Add logs from your application, server, database, or network device. We’ll keep the originals and show known error explanations and next steps.';
   $('#empty-action').textContent = hasData ? 'Clear filters' : '＋ Add your first logs';
   $('#empty-action').toggleAttribute('data-import', !hasData);
   $('#empty-action').disabled = !connected && !hasData;
   $('#empty-formats').hidden = hasData;
-  $('#footer-count').textContent = rows.length ? `Showing ${number((page - 1) * pageSize + 1)}–${number(Math.min(page * pageSize, rows.length))} of ${countText(rows.length)}` : hasData ? `0 of ${countText(state.events.length)}` : 'No logs added yet';
+  const total = state.pagination?.total ?? rows.length;
+  $('#footer-count').textContent = rows.length ? `Showing ${number((page - 1) * pageSize + 1)}–${number(Math.min(page * pageSize, total))} of ${countText(total)}` : hasData ? `0 of ${countText(total)}` : 'No logs added yet';
   $('#page-number').textContent = `Page ${page} of ${pages}`;
   $('#previous-page').disabled = page <= 1;
   $('#next-page').disabled = page >= pages;
 }
 function renderSources() {
-  const sources = [...new Set(state.events.map(row => row.source))].sort();
-  $('#source-list').innerHTML = sources.length ? sources.map(source => {
-    const rows = state.events.filter(row => row.source === source);
-    const ready = rows.filter(row => row.status === 'normalized').length;
-    const review = rows.filter(isReview).length;
+  const sources = state.sources || [];
+  $('#source-list').innerHTML = sources.length ? sources.map(stat => {
+    const source = stat.name;
+    const ready = stat.normalized;
+    const review = stat.review;
     const rules = state.contracts.filter(rule => rule.source === source && rule.active);
-    return `<article class="source-card"><div class="source-card-heading"><span class="source-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 4.5h14v15H5z"/><path d="M8 8h8M8 12h8M8 16h5"/></svg></span><h2>${esc(source)}</h2></div><p>${[...new Set(rows.map(row => row.format))].map(esc).join(' · ')}</p><div class="source-stats"><div><strong>${number(rows.length)}</strong><span>Logs added</span></div><div><strong>${number(ready)}</strong><span>Ready to export</span></div><div><strong>${number(review)}</strong><span>Need review</span></div></div><div class="source-card-footer"><span>${rules.length ? `${countText(rules.length, 'format')} reviewed` : 'Field review needed'}</span><button class="button" data-source="${esc(source)}">View logs →</button></div>${rules.length ? `<details><summary>Saved field settings</summary>${rules.map(rule => `<div class="saved-rule"><strong>Settings version ${rule.version}</strong><dl>${Object.entries(JSON.parse(rule.mapping)).map(([key,target]) => `<div><dt>${esc(fieldNames[target])}</dt><dd>${esc(key)}</dd></div>`).join('')}</dl></div>`).join('')}</details>` : ''}</article>`;
+    return `<article class="source-card"><div class="source-card-heading"><span class="source-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 4.5h14v15H5z"/><path d="M8 8h8M8 12h8M8 16h5"/></svg></span><h2>${esc(source)}</h2></div><p>${stat.formats.map(esc).join(' · ')}</p><div class="source-stats"><div><strong>${number(stat.count)}</strong><span>Logs added</span></div><div><strong>${number(ready)}</strong><span>Ready to export</span></div><div><strong>${number(review)}</strong><span>Need review</span></div></div><div class="source-card-footer"><span>${rules.length ? `${countText(rules.length, 'format')} reviewed` : 'Field review needed'}</span><button class="button" data-source="${esc(source)}">View logs →</button></div>${rules.length ? `<details><summary>Saved field settings</summary>${rules.map(rule => `<div class="saved-rule"><strong>Settings version ${rule.version}</strong><dl>${Object.entries(JSON.parse(rule.mapping)).map(([key,target]) => `<div><dt>${esc(fieldNames[target])}</dt><dd>${esc(key)}</dd></div>`).join('')}</dl></div>`).join('')}</details>` : ''}</article>`;
   }).join('') : '<div class="plain-empty"><span aria-hidden="true" class="empty-icon"><svg viewBox="0 0 24 24"><path d="M5 4.5h14v15H5z"/><path d="M8 8h8M8 12h8M8 16h5"/></svg></span><h2>No sources yet</h2><p>Add your first logs and give the device a name. It will appear here automatically.</p><button class="button primary" data-import>＋ Add logs</button></div>';
 }
 function renderActivity() {
@@ -151,7 +159,7 @@ function changeView(view) {
 function setFilter(value) {
   filter = value; page = 1;
   $$('[data-filter]').forEach(button => { button.classList.toggle('selected', button.dataset.filter === value); button.setAttribute('aria-pressed', String(button.dataset.filter === value)); });
-  renderEvents();
+  refresh().catch(error => notify(error.message, true));
 }
 function friendlyError(text) {
   if (text.startsWith('Required field unavailable: ')) return `Choose a field for ${fieldNames[text.split(': ')[1]] || text.split(': ')[1]}.`;
@@ -167,8 +175,8 @@ function renderDiagnosis(diagnosis) {
   const identified = diagnosis.status === 'identified';
   return `<section class="diagnosis-card ${identified ? 'identified' : 'unrecognized'}"><div class="diagnosis-heading"><strong>Log explanation</strong><span>${identified ? 'Known pattern' : 'No known match'}</span></div><h3>${esc(diagnosis.title)}</h3><p>${esc(diagnosis.explanation)}</p><strong>Suggested next steps</strong><ul>${diagnosis.recommended_actions.map(action => `<li>${esc(action)}</li>`).join('')}</ul><small>Guidance only. TraceWeave did not change your code or configuration.</small></section>`;
 }
-function inspect(id) {
-  const row = state.events.find(item => item.id === id);
+async function inspect(id) {
+  const row = await api(`/api/detail?id=${id}`);
   if (!row) return;
   selected = row;
   const required = row.profile?.required || ['src_ip','dst_ip','action'];
@@ -199,6 +207,16 @@ function showImport() {
   $('#import-dialog').showModal();
   $('#source-name').focus();
 }
+$('#detail-dialog').addEventListener('close', () => {
+  selected = null;
+  $('#detail-content').innerHTML = '';
+  $('#history-panel').innerHTML = '';
+});
+$('#import-dialog').addEventListener('close', () => {
+  $('#log-input').value = '';
+  $('#log-file').value = '';
+  selectFile(null);
+});
 function setInputMethod(method) {
   inputMethod = method;
   $('#file-input-panel').hidden = method !== 'file';
@@ -214,7 +232,7 @@ function selectFile(file) {
 document.addEventListener('click', async event => {
   const button = event.target.closest('button');
   if (!button || button.disabled) return;
-  const busyIds = ['approve','rollback','verify','export','refresh','retry'];
+  const busyIds = ['approve','rollback','verify','export','refresh','retry','delete-workspace'];
   const busy = busyIds.includes(button.id);
   if (busy) button.disabled = true;
   try {
@@ -223,15 +241,25 @@ document.addEventListener('click', async event => {
     if (button.hasAttribute('data-import')) { showImport(); return; }
     if (button.dataset.input) { setInputMethod(button.dataset.input); return; }
     if (button.dataset.filter) { setFilter(button.dataset.filter); return; }
-    if (button.dataset.inspect) { inspect(Number(button.dataset.inspect)); return; }
+    if (button.dataset.inspect) { await inspect(Number(button.dataset.inspect)); return; }
     if (button.dataset.source) { changeView('logs'); $('#source-filter').value = button.dataset.source; $('#search').value = ''; setFilter('all'); return; }
     if (button.id === 'empty-action') { $('#search').value = ''; $('#source-filter').value = ''; setFilter('all'); }
-    if (button.id === 'previous-page') { page--; renderEvents(); }
-    if (button.id === 'next-page') { page++; renderEvents(); }
-    if (button.id === 'review-next') inspect(state.events.find(isReview).id);
+    if (button.id === 'previous-page') { page--; await refresh(); }
+    if (button.id === 'next-page') { page++; await refresh(); }
+    if (button.id === 'review-next') await inspect(state.events.find(isReview).id);
     if (['refresh','retry'].includes(button.id)) { await refresh(); $('#notice').hidden = true; }
     if (button.id === 'verify') { const result = await api('/api/verify'); notify(result.failed.length ? `${countText(result.failed.length)} failed the original-content check. Affected IDs: ${result.failed.join(', ')}.` : `All ${countText(result.verified)} match their saved original bytes.`, !!result.failed.length); }
     if (button.id === 'export') { const response = await request('/api/export'); download(await response.blob(),'traceweave-records.ndjson'); notify('All log results have been exported as NDJSON. Raw log contents are excluded.'); }
+    if (button.id === 'delete-workspace') {
+      const warning = 'Delete all workspace records, originals, mappings, and history? This cannot be undone. Your account remains. Previously downloaded or separately exported copies are not deleted.';
+      if (!window.confirm(warning)) return;
+      await api('/api/workspace/delete', {confirm:true});
+      state = {events:[], counts:{normalized:0,needs_mapping:0,drift:0,parsed:0,quarantined:0}, contracts:[], audit:[], targets:[], raw_bytes:0};
+      signature = ''; selected = null; filter = 'all'; page = 1;
+      if ($('#detail-dialog').open) $('#detail-dialog').close();
+      renderWorkspace();
+      notify('Workspace data deleted. Your sign-in account remains active.');
+    }
     if (button.id === 'download-raw') download(Uint8Array.from(atob(selected.raw_base64), char => char.charCodeAt(0)), `log-${selected.id}-original.log`);
     if (button.id === 'show-history') { const rows = await api(`/api/history?id=${selected.id}`); $('#history-panel').innerHTML = rows.map(row => `<div class="history-item"><strong>Revision ${row.revision} · ${labels[row.status]}</strong><p>${row.contract_version ? `Field settings version ${row.contract_version}` : 'No approved field settings'}</p><pre>${esc(JSON.stringify(row.canonical,null,2))}</pre></div>`).join(''); }
     if (button.id === 'approve') {
@@ -244,10 +272,10 @@ document.addEventListener('click', async event => {
         mapping[key] = select.dataset.target;
       }
       const result = await api('/api/approve', {source:selected.source,fingerprint:selected.fingerprint,mapping});
-      await refresh(); inspect(selected.id);
+      await refresh(); await inspect(selected.id);
       notify(`Field settings saved. ${countText(result.normalized)} ready to export out of ${countText(result.replayed)} processed.`);
     }
-    if (button.id === 'rollback') { const result = await api('/api/rollback',{source:selected.source,fingerprint:selected.fingerprint}); await refresh(); inspect(selected.id); notify(`Restored settings version ${result.version} and processed ${countText(result.replayed)} again.`); }
+    if (button.id === 'rollback') { const result = await api('/api/rollback',{source:selected.source,fingerprint:selected.fingerprint}); await refresh(); await inspect(selected.id); notify(`Restored settings version ${result.version} and processed ${countText(result.replayed)} again.`); }
   } catch (error) {
     if ($('#detail-dialog').open) { $('#detail-error').textContent = error.message; $('#detail-error').hidden = false; $('#detail-error').scrollIntoView({block:'nearest'}); }
     else notify(error.message,true);
@@ -256,8 +284,16 @@ document.addEventListener('click', async event => {
     if (busy) { $('#verify').disabled = !connected || !state.events.length; $('#export').disabled = !connected || !state.events.length; }
   }
 });
-$('#search').addEventListener('input', () => { page = 1; renderEvents(); });
-$('#source-filter').addEventListener('change', () => { page = 1; renderEvents(); });
+let searchTimer = null;
+$('#search').addEventListener('input', () => {
+  page = 1;
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => refresh().catch(error => notify(error.message, true)), 250);
+});
+$('#source-filter').addEventListener('change', () => {
+  page = 1;
+  refresh().catch(error => notify(error.message, true));
+});
 $('#log-file').addEventListener('change', () => selectFile($('#log-file').files[0]));
 for (const name of ['dragenter','dragover']) $('#drop-zone').addEventListener(name, event => { event.preventDefault(); $('#drop-zone').classList.add('dragging'); });
 $('#drop-zone').addEventListener('dragleave', () => $('#drop-zone').classList.remove('dragging'));
@@ -267,6 +303,7 @@ $('#import-form').addEventListener('submit', async event => {
   if (importing) return;
   importing = true;
   const button = $('#import-submit'); button.disabled = true; button.textContent = 'Processing…';
+  $('#delete-workspace').disabled = true;
   $('#import-error').hidden = true;
   let added = null;
   try {
@@ -293,7 +330,7 @@ $('#import-form').addEventListener('submit', async event => {
   } catch (error) {
     if (added) notify(`${countText(added.ingested)} were saved, but the display could not refresh. Reconnect to see them; do not upload again.`,true);
     else { $('#import-error').textContent = error.message; $('#import-error').hidden = false; }
-  } finally { importing = false; button.disabled = !connected; button.textContent = 'Add logs →'; }
+  } finally { importing = false; button.disabled = !connected; $('#delete-workspace').disabled = !connected; button.textContent = 'Add logs →'; }
 });
 $$('[data-import]').forEach(button => button.disabled = true);
 startWorkspace().catch(error => { document.documentElement.classList.remove('hosted-preload'); $('#boot-screen').hidden = true; setConnection(false); notify(error.message, true); });

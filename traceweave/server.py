@@ -18,6 +18,40 @@ from .cloud import CloudExport
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def csv_records(raw):
+    text = raw.decode("utf-8-sig", errors="strict")
+    text_stream = io.StringIO(text, newline="")
+    lines = text_stream.readlines()
+    text_stream.seek(0)
+    reader = csv.reader(text_stream, strict=True)
+    try:
+        header = next(reader)
+        header_end = reader.line_num
+        if len(header) < 2 or not all(re.fullmatch(r"[A-Za-z_][\w. /-]*", key) for key in header):
+            raise ValueError("Invalid CSV header")
+        if len(set(header)) != len(header):
+            raise ValueError("CSV header contains duplicate fields")
+        records = []
+        previous_line = header_end
+        for row in reader:
+            end_line = reader.line_num
+            if not row:
+                previous_line = end_line
+                continue
+            if len(row) != len(header):
+                raise ValueError("CSV row has a different number of fields than its header")
+            row_text = "".join(lines[previous_line:end_line])
+            previous_line = end_line
+            records.append(row_text.encode("utf-8"))
+        if not records:
+            raise ValueError("CSV file must contain at least one data row")
+        return records, {"format": "CSV", "header": header}
+    except StopIteration as exc:
+        raise ValueError("CSV file must contain a header and data rows") from exc
+    except csv.Error as exc:
+        raise ValueError(f"Invalid CSV: {exc}") from exc
+
+
 class Handler(BaseHTTPRequestHandler):
     @property
     def engine(self):
@@ -39,6 +73,18 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def send_ndjson(self, rows, filename="traceweave-records.ndjson"):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.end_headers()
+        for row in rows:
+            self.wfile.write(json.dumps(row, separators=(",", ":")).encode("utf-8"))
+            self.wfile.write(b"\n")
+
     def local_request(self):
         allowed = {f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"}
         return self.headers.get("Host") in allowed and self.headers.get("Origin", "http://" + self.headers.get("Host", "")) in {"http://" + h for h in allowed}
@@ -50,7 +96,16 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/session":
             return self.send({"hosted": False, "authenticated": True})
         if path == "/api/state":
-            return self.send(self.engine.state())
+            params = parse_qs(urlparse(self.path).query)
+            try:
+                offset = int(params.get("offset", ["0"])[0])
+                limit = int(params.get("limit", ["25"])[0]) if "limit" in params else None
+                source = params.get("source", [""])[0].strip() or None
+                status = params.get("status", [""])[0].strip() or None
+                query = params.get("q", [""])[0].strip() or None
+                return self.send(self.engine.state(offset=offset, limit=limit, source=source, status=status, query=query))
+            except ValueError as exc:
+                return self.send({"error": str(exc)}, 400)
         if path == "/api/model":
             return self.send(model_info())
         if path == "/api/cloud":
@@ -58,14 +113,22 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/verify":
             return self.send(self.engine.verify())
         if path == "/api/export":
-            rows = self.engine.export()
-            return self.send(("\n".join(json.dumps(r) for r in rows) + ("\n" if rows else "")).encode(), content_type="application/x-ndjson", filename="traceweave-records.ndjson")
+            return self.send_ndjson(self.engine.export_rows())
         if path == "/api/history":
             try:
                 event_id = int(parse_qs(urlparse(self.path).query).get("id", ["0"])[0])
             except ValueError:
                 return self.send({"error": "Invalid event ID"}, 400)
             return self.send(self.engine.history(event_id))
+        if path == "/api/detail":
+            try:
+                event_id = int(parse_qs(urlparse(self.path).query).get("id", ["0"])[0])
+            except ValueError:
+                return self.send({"error": "Invalid event ID"}, 400)
+            detail = self.engine.detail(event_id)
+            if detail is None:
+                return self.send({"error": "Event not found"}, 404)
+            return self.send(detail)
         assets = {
             "/": ("index.html", "text/html; charset=utf-8"),
             "/app.js": ("app.js", "application/javascript"),
@@ -97,6 +160,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(self.server.cloud.check())
             if path == "/api/cloud/sync":
                 return self.send(self.server.cloud.sync(data.get("include_originals")))
+            if path == "/api/workspace/delete":
+                if data.get("confirm") is not True:
+                    raise ValueError("Explicit confirmation is required to delete workspace data")
+                engine.clear()
+                cloud = getattr(self.server, "cloud", None)
+                if cloud:
+                    cloud.reload_workspace_id()
+                return self.send({"deleted": True})
             if path == "/api/ingest":
                 source = data.get("source", "uploaded-device")
                 if isinstance(source, str):
@@ -108,6 +179,8 @@ class Handler(BaseHTTPRequestHandler):
                 if mode not in ("auto", "single", "lines"):
                     raise ValueError("Choose automatic detection, one record per line, or a single record")
                 single = mode == "single"
+                records = None
+                parse_context = None
                 nonempty_lines = [line for line in raw.splitlines(keepends=True) if line.strip()]
                 if mode == "auto":
                     # Detect complete objects without altering their original bytes.
@@ -119,10 +192,14 @@ class Handler(BaseHTTPRequestHandler):
                             pass
                     elif text.startswith("<") and not text[1:2].isdigit():
                         single = True
-                    elif len(nonempty_lines) == 2 and b"," in nonempty_lines[0]:
-                        header = next(csv.reader(io.StringIO(text)), [])
-                        single = len(header) > 1 and all(re.fullmatch(r"[A-Za-z_][\w. /-]*", key) for key in header)
-                records = [raw] if single else nonempty_lines
+                    elif nonempty_lines and b"," in nonempty_lines[0]:
+                        header = next(csv.reader(io.StringIO(nonempty_lines[0].decode("utf-8-sig", errors="replace"))), [])
+                        if len(header) > 1 and all(re.fullmatch(r"[A-Za-z_][\w. /-]*", key) for key in header):
+                            records, parse_context = csv_records(raw)
+                if mode == "single" or single:
+                    records = [raw]
+                elif mode != "auto" or not records:
+                    records = nonempty_lines
                 if not records:
                     raise ValueError("Upload must contain at least one non-empty record")
                 if len(records) > 2000 or any(len(record) > 262144 for record in records):
@@ -130,8 +207,7 @@ class Handler(BaseHTTPRequestHandler):
                 workspace_limit = getattr(self, "workspace_limit", 10000)
                 if len(engine.latest()) + len(records) > workspace_limit:
                     raise ValueError(f"Workspace limit: {workspace_limit:,} records. This upload was not saved.")
-                for record in records:
-                    engine.ingest(source, record)
+                engine.ingest_many(source, records, parse_context)
                 return self.send({"ingested": len(records), "source": source})
             if path == "/api/approve":
                 return self.send(engine.approve(data["source"], data["fingerprint"], data["mapping"]))

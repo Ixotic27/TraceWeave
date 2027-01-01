@@ -38,10 +38,14 @@ The save RPC derives ownership from `auth.uid()`, never browser input. It commit
 the complete snapshot with a compare-and-swap revision. Originals (base64), all
 result revisions, source contracts, activity, and recent operation receipts are
 retained. A success response is sent only after Supabase accepts the save.
+Users can delete their active workspace from the UI. The owner-scoped delete RPC
+checks the current revision under the same advisory lock as saves, removes the
+workspace row, and clears the in-memory cache. The account remains active.
 
 The server uses request-local in-memory SQLite engines; Render's ephemeral disk
-is never primary storage. The bounded cache stores serialized snapshots and
-checks their remote revision on reads. Restarts and deployments reconstruct from
+is never primary storage. The bounded cache stores snapshots and checks their
+remote revision on reads; its size is bounded by serialized snapshot size.
+Restarts and deployments reconstruct from
 Supabase. Conflicting saves fail with a refresh message. The most recent 256
 operation IDs are persisted for replay deduplication; API clients must reuse
 their ID for retries. The website never automatically resubmits an uncertain
@@ -55,12 +59,20 @@ are printed in request logs. Local `python -m traceweave.server` remains isolate
 on loopback with optional explicit cloud export; existing local logs are never
 copied into the online service automatically.
 
+`/healthz` is a dependency-independent liveness probe. `/readyz` checks the
+Supabase Auth and REST API health endpoints, with a short timeout and a
+15-second cached result; it returns HTTP 503 when either dependency is
+unavailable. The readiness response does not expose credentials or workspace
+data. Render continues to use `/healthz` so a temporary Supabase outage does not
+cause application restarts; external uptime monitoring can check `/readyz`.
+
 ## Free-service limits
 
 - 1,000 logs per workspace; 2 MB per upload; 8 MB of complete workspace history.
 - 128 MB aggregate logical workspace storage, leaving headroom in Supabase Free.
-- Four simultaneous server requests; 16 MB snapshot cache. This is bounded file
-  ingestion and review, not billion-event production throughput.
+- Four simultaneous server requests; at most eight cached snapshots and 8 MB
+  total serialized cache data. This supports bounded file ingestion and review,
+  not billion-event production throughput.
 - Free Render sleeps when idle; the first visit can take time to wake up.
 - Free Supabase quotas and inactivity policies apply. Export important records
   regularly; application persistence is not an independent disaster backup.
