@@ -2,10 +2,10 @@
 const $ = selector => document.querySelector(selector);
 const $$ = selector => [...document.querySelectorAll(selector)];
 const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
-const labels = {normalized:'Ready to export', needs_mapping:'Needs review', drift:'Format changed', quarantined:'Couldn’t process'};
+const labels = {normalized:'Ready to export', needs_mapping:'Needs review', drift:'Format changed', parsed:'Parsed', quarantined:'Couldn’t process'};
 const fieldNames = {src_ip:'Source IP', dst_ip:'Destination IP', action:'Action', src_port:'Source port', dst_port:'Destination port', protocol:'Protocol', timestamp:'Time'};
 const fieldHelp = {src_ip:'Where traffic came from', dst_ip:'Where traffic was going', action:'Whether the device allowed or denied traffic', src_port:'Port used by the sender', dst_port:'Port on the receiving device', protocol:'TCP, UDP, ICMP, or ICMPv6', timestamp:'Date and time, including timezone'};
-let state = {events:[], counts:{}, contracts:[], audit:[], targets:[]};
+let state = {events:[], counts:{}, contracts:[], audit:[], targets:[], liveSources:[]};
 let connected = false, loaded = false, refreshing = null, signature = '', filter = 'all', page = 1, selected = null, inputMethod = 'file', chosenFile = null;
 let importing = false;
 let hosted = location.hostname.endsWith('.onrender.com'), authenticated = !hosted;
@@ -30,8 +30,10 @@ function setConnection(ok) {
   if (hosted) $('#connection-message').textContent = 'The workspace is reconnecting. Wait a moment, then refresh.';
   $$('[data-import]').forEach(button => button.disabled = !ok);
   $('#verify').disabled = !ok || !state.events.length;
-  $('#export').disabled = !ok || !state.counts.normalized;
+  $('#export').disabled = !ok || !state.events.length;
   $('#import-submit').disabled = !ok || importing;
+  $('#delete-workspace').disabled = !ok || importing;
+  $$('[data-live-control]').forEach(button => button.disabled = !ok || hosted);
   if ($('#approve')) $('#approve').disabled = !ok;
   if ($('#rollback')) $('#rollback').disabled = !ok;
 }
@@ -66,14 +68,26 @@ async function refresh() {
   if (hosted && !authenticated) return;
   if (refreshing) return refreshing;
   refreshing = (async () => {
-    const next = await api('/api/state');
+    const params = new URLSearchParams({
+      offset: String((page - 1) * pageSize),
+      limit: String(pageSize),
+      status: filter === 'all' ? '' : filter,
+      source: $('#source-filter').value,
+      q: $('#search').value.trim(),
+    });
+    const next = await api(`/api/state?${params}`);
     if (!Array.isArray(next.events) || !next.counts) throw new Error('Unexpected workspace response.');
-    state = next; loaded = true;
+    state = {...next, liveSources:state.liveSources || []}; loaded = true;
+    if (!hosted) {
+      const live = await api('/api/live/sources');
+      if (!Array.isArray(live.sources)) throw new Error('Unexpected live-source response.');
+      state.liveSources = live.sources;
+    } else state.liveSources = [];
     const nextSignature = JSON.stringify([next.events.map(row => [row.id,row.revision]), next.contracts, next.audit]);
     if (nextSignature !== signature) {
       signature = nextSignature;
       renderWorkspace();
-    }
+    } else renderLiveSources();
     setConnection(true);
     $('#last-updated').textContent = `Updated ${new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'})} · refreshes every 10s`;
   })();
@@ -81,18 +95,19 @@ async function refresh() {
 }
 function renderWorkspace() {
   const review = state.counts.needs_mapping + state.counts.drift;
-  $('#total').textContent = number(state.events.length);
-  $('#nav-count').textContent = number(state.events.length);
-  $('#event-count').textContent = number(state.events.length);
+  const total = state.pagination?.total ?? state.events.length;
+  $('#total').textContent = number(total);
+  $('#nav-count').textContent = number(total);
+  $('#event-count').textContent = number(total);
   $('#normalized').textContent = number(state.counts.normalized);
   $('#review').textContent = number(review);
   $('#quarantined').textContent = number(state.counts.quarantined);
   $('#bytes').textContent = `${sizeText(state.raw_bytes)} of originals saved`;
-  $('#getting-started').hidden = state.events.length > 0;
+  $('#getting-started').hidden = total > 0;
   $('#review-banner').hidden = !review;
   $('#review-summary').textContent = `${countText(review)} ${review === 1 ? 'needs' : 'need'} a quick review`;
-  $('#list-caption').textContent = state.events.length ? 'Newest first. Open a log to see its details or review its fields.' : 'Only the logs you add appear here.';
-  const sources = [...new Set(state.events.map(row => row.source))].sort();
+  $('#list-caption').textContent = total ? 'Newest first. Open a log to see its details or review its fields.' : 'Only the logs you add appear here.';
+  const sources = (state.sources || []).map(item => item.name).sort();
   const source = $('#source-filter').value;
   $('#source-filter').innerHTML = '<option value="">All sources</option>' + sources.map(name => `<option value="${esc(name)}">${esc(name)}</option>`).join('');
   $('#source-filter').value = sources.includes(source) ? source : '';
@@ -100,36 +115,58 @@ function renderWorkspace() {
   renderEvents(); renderSources(); renderActivity();
 }
 function renderEvents() {
-  const query = $('#search').value.trim().toLowerCase();
-  const source = $('#source-filter').value;
-  const rows = state.events.filter(row => (filter === 'all' || (filter === 'review' ? isReview(row) : row.status === filter)) && (!source || row.source === source) && (!query || `${row.source} ${row.raw_text} ${JSON.stringify(row.canonical)}`.toLowerCase().includes(query))).reverse();
-  const pages = Math.max(1, Math.ceil(rows.length / pageSize));
+  const rows = state.events;
+  const pages = Math.max(1, Math.ceil((state.pagination?.total ?? rows.length) / pageSize));
   page = Math.min(page, pages);
-  const visible = rows.slice((page - 1) * pageSize, page * pageSize);
+  const visible = rows;
   $('#events-body').innerHTML = visible.map(row => `<tr><td><button class="event-button" data-inspect="${row.id}"><strong>${esc(row.source)}</strong><small>Log #${row.id}</small></button></td><td class="connection-cell"><span>${esc(row.canonical.src_ip || 'Not identified')}</span><span class="connection-arrow">→</span><span>${esc(row.canonical.dst_ip || 'Not identified')}</span>${row.status !== 'normalized' && Object.keys(row.canonical).length ? '<small>Suggested · not yet validated</small>' : ''}</td><td>${row.canonical.action ? `<span class="action-label ${row.canonical.action === 'allow' ? 'allow' : 'deny'}">${row.canonical.action === 'allow' ? 'Allow' : 'Deny'}</span>` : '<span class="muted">—</span>'}</td><td><span class="format-label">${esc(row.format)}</span></td><td><span class="status ${row.status}">${labels[row.status]}</span></td><td><button class="icon-button" data-inspect="${row.id}" aria-label="Open log ${row.id}">→</button></td></tr>`).join('');
   $('#table-wrap').hidden = !rows.length;
   $('#empty').hidden = !!rows.length;
-  const hasData = state.events.length > 0;
+  const hasData = (state.pagination?.total ?? state.events.length) > 0;
   $('#empty-title').textContent = hasData ? 'No logs match these filters' : 'Start with your first log file';
-  $('#empty-description').textContent = hasData ? 'Try a different search, source, or status to find your logs.' : 'Add logs from a firewall, gateway, or other network device. We’ll keep the originals and help you review the important fields.';
+  $('#empty-description').textContent = hasData ? 'Try a different search, source, or status to find your logs.' : 'Add logs from your application, server, database, or network device. We’ll keep the originals and show known error explanations and next steps.';
   $('#empty-action').textContent = hasData ? 'Clear filters' : '＋ Add your first logs';
   $('#empty-action').toggleAttribute('data-import', !hasData);
   $('#empty-action').disabled = !connected && !hasData;
   $('#empty-formats').hidden = hasData;
-  $('#footer-count').textContent = rows.length ? `Showing ${number((page - 1) * pageSize + 1)}–${number(Math.min(page * pageSize, rows.length))} of ${countText(rows.length)}` : hasData ? `0 of ${countText(state.events.length)}` : 'No logs added yet';
+  const total = state.pagination?.total ?? rows.length;
+  $('#footer-count').textContent = rows.length ? `Showing ${number((page - 1) * pageSize + 1)}–${number(Math.min(page * pageSize, total))} of ${countText(total)}` : hasData ? `0 of ${countText(total)}` : 'No logs added yet';
   $('#page-number').textContent = `Page ${page} of ${pages}`;
   $('#previous-page').disabled = page <= 1;
   $('#next-page').disabled = page >= pages;
 }
 function renderSources() {
-  const sources = [...new Set(state.events.map(row => row.source))].sort();
-  $('#source-list').innerHTML = sources.length ? sources.map(source => {
-    const rows = state.events.filter(row => row.source === source);
-    const ready = rows.filter(row => row.status === 'normalized').length;
-    const review = rows.filter(isReview).length;
+  const sources = state.sources || [];
+  $('#source-list').innerHTML = sources.length ? sources.map(stat => {
+    const source = stat.name;
+    const ready = stat.normalized;
+    const review = stat.review;
     const rules = state.contracts.filter(rule => rule.source === source && rule.active);
-    return `<article class="source-card"><div class="source-card-heading"><span class="source-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 4.5h14v15H5z"/><path d="M8 8h8M8 12h8M8 16h5"/></svg></span><h2>${esc(source)}</h2></div><p>${[...new Set(rows.map(row => row.format))].map(esc).join(' · ')}</p><div class="source-stats"><div><strong>${number(rows.length)}</strong><span>Logs added</span></div><div><strong>${number(ready)}</strong><span>Ready to export</span></div><div><strong>${number(review)}</strong><span>Need review</span></div></div><div class="source-card-footer"><span>${rules.length ? `${countText(rules.length, 'format')} reviewed` : 'Field review needed'}</span><button class="button" data-source="${esc(source)}">View logs →</button></div>${rules.length ? `<details><summary>Saved field settings</summary>${rules.map(rule => `<div class="saved-rule"><strong>Settings version ${rule.version}</strong><dl>${Object.entries(JSON.parse(rule.mapping)).map(([key,target]) => `<div><dt>${esc(fieldNames[target])}</dt><dd>${esc(key)}</dd></div>`).join('')}</dl></div>`).join('')}</details>` : ''}</article>`;
+    return `<article class="source-card"><div class="source-card-heading"><span class="source-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 4.5h14v15H5z"/><path d="M8 8h8M8 12h8M8 16h5"/></svg></span><h2>${esc(source)}</h2></div><p>${stat.formats.map(esc).join(' · ')}</p><div class="source-stats"><div><strong>${number(stat.count)}</strong><span>Logs added</span></div><div><strong>${number(ready)}</strong><span>Ready to export</span></div><div><strong>${number(review)}</strong><span>Need review</span></div></div><div class="source-card-footer"><span>${rules.length ? `${countText(rules.length, 'format')} reviewed` : 'Field review needed'}</span><button class="button" data-source="${esc(source)}">View logs →</button></div>${rules.length ? `<details><summary>Saved field settings</summary>${rules.map(rule => `<div class="saved-rule"><strong>Settings version ${rule.version}</strong><dl>${Object.entries(JSON.parse(rule.mapping)).map(([key,target]) => `<div><dt>${esc(fieldNames[target])}</dt><dd>${esc(key)}</dd></div>`).join('')}</dl></div>`).join('')}</details>` : ''}</article>`;
   }).join('') : '<div class="plain-empty"><span aria-hidden="true" class="empty-icon"><svg viewBox="0 0 24 24"><path d="M5 4.5h14v15H5z"/><path d="M8 8h8M8 12h8M8 16h5"/></svg></span><h2>No sources yet</h2><p>Add your first logs and give the device a name. It will appear here automatically.</p><button class="button primary" data-import>＋ Add logs</button></div>';
+  renderLiveSources();
+}
+function renderLiveSources() {
+  const list = $('#live-source-list');
+  if (!list) return;
+  const sources = state.liveSources || [];
+  list.innerHTML = sources.length ? sources.map(source => {
+    const config = source.config || {};
+    const counters = source.counters || {};
+    const details = source.details || {};
+    const kind = source.kind === 'file' ? 'File tail' : 'TCP syslog';
+    const endpoint = source.kind === 'file'
+      ? `<code>${esc(config.path)}</code>`
+      : `${esc(config.host)}:${esc(config.port)} · ${esc(config.framing)}`;
+    const status = source.status === 'running' ? 'Running' : source.status === 'error' ? 'Paused · needs attention' : 'Stopped';
+    const actions = source.status === 'stopped'
+      ? `<button class="button" data-live-control data-live-action="start" data-source-id="${esc(source.source_id)}">Start</button>`
+      : `<button class="button" data-live-control data-live-action="stop" data-source-id="${esc(source.source_id)}">Stop</button>${source.kind === 'file' && source.status === 'error' ? `<button class="button" data-live-control data-live-action="rebase-end" data-source-id="${esc(source.source_id)}">Rebase at end</button><button class="button" data-live-control data-live-action="rebase-start" data-source-id="${esc(source.source_id)}">Rebase from start</button>` : ''}`;
+    const lastError = source.last_error || details.last_error;
+    const tcpCounts = source.kind === 'tcp' ? `<div><strong>${number(details.connections_accepted)}</strong><span>Connections</span></div><div><strong>${number(details.frame_errors)}</strong><span>Frame errors</span></div>` : '';
+    return `<article class="live-source-card"><div class="live-source-heading"><div><span class="eyebrow">${kind}</span><h3>${esc(source.source_name)}</h3></div><span class="live-status ${source.status}">${status}</span></div><p class="live-endpoint">${endpoint}</p><div class="live-counters"><div><strong>${number(counters.received)}</strong><span>Received</span></div><div><strong>${number(counters.retained)}</strong><span>Retained</span></div><div><strong>${number(counters.rejected)}</strong><span>Rejected</span></div><div><strong>${number(counters.pending)}</strong><span>Pending</span></div>${tcpCounts}</div>${lastError ? `<p class="live-error" role="alert">${esc(lastError)}</p>` : ''}<div class="live-actions">${actions}</div></article>`;
+  }).join('') : '<p class="live-empty">No live sources configured. Start a file tail or TCP listener above.</p>';
+  $$('[data-live-control]').forEach(button => button.disabled = !connected || hosted);
 }
 function renderActivity() {
   $('#activity-list').innerHTML = state.audit.length ? state.audit.map(item => {
@@ -151,7 +188,7 @@ function changeView(view) {
 function setFilter(value) {
   filter = value; page = 1;
   $$('[data-filter]').forEach(button => { button.classList.toggle('selected', button.dataset.filter === value); button.setAttribute('aria-pressed', String(button.dataset.filter === value)); });
-  renderEvents();
+  refresh().catch(error => notify(error.message, true));
 }
 function friendlyError(text) {
   if (text.startsWith('Required field unavailable: ')) return `Choose a field for ${fieldNames[text.split(': ')[1]] || text.split(': ')[1]}.`;
@@ -162,8 +199,13 @@ function friendlyError(text) {
   if (text.includes('Unsupported structure')) return 'This log format is not supported yet. Its original content is saved and available to download.';
   return text;
 }
-function inspect(id) {
-  const row = state.events.find(item => item.id === id);
+function renderDiagnosis(diagnosis) {
+  if (!diagnosis) return '<div class="diagnosis-card"><strong>Log explanation unavailable</strong><p>This saved record predates log diagnosis or its original content failed integrity verification.</p></div>';
+  const identified = diagnosis.status === 'identified';
+  return `<section class="diagnosis-card ${identified ? 'identified' : 'unrecognized'}"><div class="diagnosis-heading"><strong>Log explanation</strong><span>${identified ? 'Known pattern' : 'No known match'}</span></div><h3>${esc(diagnosis.title)}</h3><p>${esc(diagnosis.explanation)}</p><strong>Suggested next steps</strong><ul>${diagnosis.recommended_actions.map(action => `<li>${esc(action)}</li>`).join('')}</ul><small>Guidance only. TraceWeave did not change your code or configuration.</small></section>`;
+}
+async function inspect(id) {
+  const row = await api(`/api/detail?id=${id}`);
   if (!row) return;
   selected = row;
   const required = row.profile?.required || ['src_ip','dst_ip','action'];
@@ -171,15 +213,15 @@ function inspect(id) {
   const mapping = active ? JSON.parse(active.mapping) : row.suggested_mapping;
   const keys = Object.keys(row.fields);
   const matching = state.events.filter(item => item.source === row.source && item.fingerprint === row.fingerprint).length;
-  const explanations = {normalized:'These fields passed validation and are included in your export.',needs_mapping:'Check the suggested field names below. Saving applies your choices to matching logs from this source.',drift:'This source is sending a different set of fields. Review the new structure before exporting.',quarantined:'This log could not pass processing. The original is saved. Check the reason below.'};
+  const explanations = {normalized:'These fields passed validation. The source fields are also included in your export.',needs_mapping:'The dynamic source fields are included in export. You can optionally review suggested common meanings below.',drift:'The dynamic source fields are included in export. Review the new structure before saving updated common-field settings.',parsed:row.event_class === 'application_log' ? 'This application log is retained in its original fields. No network-field mapping was applied.' : 'This plain-text record is included as a message field. No field meanings were inferred.',quarantined:'This log could not pass processing. Its status and errors are exported; the original is saved separately.'};
   const errors = row.errors.filter(error => !['Review source mapping before export','Structure changed; review mapping before export'].includes(error));
   $('#detail-source').textContent = `${row.source} · ${row.format}`;
   $('#detail-title').textContent = `Log #${row.id}`;
-  $('#detail-content').innerHTML = `<div class="detail-summary"><span class="status ${row.status}">${labels[row.status]}</span><p>${explanations[row.status]}</p></div><div id="detail-error" class="form-error" role="alert" hidden></div>${errors.length ? `<div class="validation-note"><strong>What needs attention</strong><ul>${errors.map(error => `<li>${esc(friendlyError(error))}</li>`).join('')}</ul></div>` : ''}
+  $('#detail-content').innerHTML = `<div class="detail-summary"><span class="status ${row.status}">${labels[row.status]}</span><p>${explanations[row.status]}</p></div>${renderDiagnosis(row.diagnosis)}<div id="detail-error" class="form-error" role="alert" hidden></div>${errors.length ? `<div class="validation-note"><strong>What needs attention</strong><ul>${errors.map(error => `<li>${esc(friendlyError(error))}</li>`).join('')}</ul></div>` : ''}
     ${row.ai_suggestions?.length ? `<div class="ai-note"><strong>${row.ai_suggestions.length === 1 ? 'Possible field match' : 'Possible field matches'}</strong><p>${row.ai_suggestions.map(item => `${esc(item.field)} → ${esc(fieldNames[item.target])}`).join(' · ')}</p><small>Check the meaning against your device documentation before saving.</small></div>` : ''}
     ${row.warnings?.length ? `<div class="validation-note"><strong>About this log type</strong><ul>${row.warnings.map(message => `<li>${esc(message)}</li>`).join('')}</ul></div>` : ''}
-    <h3>${row.status === 'normalized' ? 'Reviewed fields' : 'Suggested fields'}</h3><dl class="field-values">${Object.entries(fieldNames).map(([target,label]) => `<div><dt>${label}</dt><dd>${esc(row.canonical[target] ?? 'Not identified')}</dd></div>`).join('')}</dl>
-    ${keys.length ? `<details class="mapping-section" ${row.status !== 'normalized' ? 'open' : ''}><summary>${row.status === 'normalized' ? 'Edit field settings' : 'Review field settings'}</summary><p>Match each meaning on the left to a field in your log. Check your device’s documentation if you’re unsure. Required fields must be assigned.</p><div id="mapping-fields">${Object.entries(fieldNames).map(([target,label]) => `<div class="mapping-row"><label for="map-${target}">${label} ${required.includes(target) ? '<span class="required-label">Required</span>' : '<span class="optional-label">Optional</span>'}<small>${fieldHelp[target]}</small></label><select id="map-${target}" data-target="${target}"><option value="">${required.includes(target) ? 'Choose a field…' : 'Leave unassigned'}</option>${keys.map((key,index) => `<option value="${index}" ${mapping[key] === target ? 'selected' : ''}>${esc(key)} — ${esc(String(row.fields[key]).slice(0,80))}</option>`).join('')}</select></div>`).join('')}</div><div class="mapping-footer"><p>Applies to ${countText(matching)} with this structure from <strong>${esc(row.source)}</strong>, plus future matches. Invalid values remain excluded from export.</p><div class="detail-actions"><button class="button primary" id="approve" ${!connected ? 'disabled' : ''}>Save settings & process logs</button>${active && state.contracts.some(rule => rule.source === row.source && rule.fingerprint === row.fingerprint && rule.version < active.version) ? `<button class="button" id="rollback" ${!connected ? 'disabled' : ''}>Restore previous settings</button>` : ''}</div></div></details>` : ''}
+    ${row.event_class !== 'application_log' ? `<h3>${row.status === 'normalized' ? 'Reviewed fields' : 'Suggested fields'}</h3><dl class="field-values">${Object.entries(fieldNames).map(([target,label]) => `<div><dt>${label}</dt><dd>${esc(row.canonical[target] ?? 'Not identified')}</dd></div>`).join('')}</dl>` : ''}
+    ${keys.length && row.format !== 'Text' && row.event_class !== 'application_log' ? `<details class="mapping-section" ${row.status !== 'normalized' ? 'open' : ''}><summary>${row.status === 'normalized' ? 'Edit field settings' : 'Review field settings'}</summary><p>Match each meaning on the left to a field in your log. Check your device’s documentation if you’re unsure. Required fields must be assigned.</p><div id="mapping-fields">${Object.entries(fieldNames).map(([target,label]) => `<div class="mapping-row"><label for="map-${target}">${label} ${required.includes(target) ? '<span class="required-label">Required</span>' : '<span class="optional-label">Optional</span>'}<small>${fieldHelp[target]}</small></label><select id="map-${target}" data-target="${target}"><option value="">${required.includes(target) ? 'Choose a field…' : 'Leave unassigned'}</option>${keys.map((key,index) => `<option value="${index}" ${mapping[key] === target ? 'selected' : ''}>${esc(key)} — ${esc(String(row.fields[key]).slice(0,80))}</option>`).join('')}</select></div>`).join('')}</div><div class="mapping-footer"><p>Applies to ${countText(matching)} with this structure from <strong>${esc(row.source)}</strong>, plus future uploads. Invalid normalized values remain identified in the export.</p><div class="detail-actions"><button class="button primary" id="approve" ${!connected ? 'disabled' : ''}>Save settings & process logs</button>${active && state.contracts.some(rule => rule.source === row.source && rule.fingerprint === row.fingerprint && rule.version < active.version) ? `<button class="button" id="rollback" ${!connected ? 'disabled' : ''}>Restore previous settings</button>` : ''}</div></div></details>` : ''}
     <details class="detail-section"><summary>Original log</summary><p>Exactly what was received. Download preserves the original bytes, including line endings.</p><pre>${esc(row.raw_text)}</pre><button class="button" id="download-raw">↓ Download original</button></details>
     <details class="detail-section"><summary>Technical details & field history</summary><p>Each reviewed value can be traced to its original field.</p>${Object.entries(row.lineage).map(([target,line]) => `<div class="lineage-item"><strong>${esc(fieldNames[target])}</strong><span>From <code>${esc(line.selector)}</code> · original value <code>${esc(JSON.stringify(line.original_value))}</code></span></div>`).join('')}<h3>Original content checksum (SHA-256)</h3><code class="raw-hash">${esc(row.raw_sha256)}</code><p>Checks local byte consistency; it does not verify the sending device.</p><h3>Output schema</h3><code>${esc(row.schema)}</code><h3>Additional fields kept from your log</h3><pre>${esc(JSON.stringify(row.unmapped,null,2))}</pre><button class="button" id="show-history">View processing history (${row.revision})</button><div id="history-panel"></div></details>`;
   if (!$('#detail-dialog').open) $('#detail-dialog').showModal();
@@ -194,6 +236,16 @@ function showImport() {
   $('#import-dialog').showModal();
   $('#source-name').focus();
 }
+$('#detail-dialog').addEventListener('close', () => {
+  selected = null;
+  $('#detail-content').innerHTML = '';
+  $('#history-panel').innerHTML = '';
+});
+$('#import-dialog').addEventListener('close', () => {
+  $('#log-input').value = '';
+  $('#log-file').value = '';
+  selectFile(null);
+});
 function setInputMethod(method) {
   inputMethod = method;
   $('#file-input-panel').hidden = method !== 'file';
@@ -209,7 +261,7 @@ function selectFile(file) {
 document.addEventListener('click', async event => {
   const button = event.target.closest('button');
   if (!button || button.disabled) return;
-  const busyIds = ['approve','rollback','verify','export','refresh','retry'];
+  const busyIds = ['approve','rollback','verify','export','refresh','retry','delete-workspace'];
   const busy = busyIds.includes(button.id);
   if (busy) button.disabled = true;
   try {
@@ -218,15 +270,35 @@ document.addEventListener('click', async event => {
     if (button.hasAttribute('data-import')) { showImport(); return; }
     if (button.dataset.input) { setInputMethod(button.dataset.input); return; }
     if (button.dataset.filter) { setFilter(button.dataset.filter); return; }
-    if (button.dataset.inspect) { inspect(Number(button.dataset.inspect)); return; }
+    if (button.dataset.inspect) { await inspect(Number(button.dataset.inspect)); return; }
     if (button.dataset.source) { changeView('logs'); $('#source-filter').value = button.dataset.source; $('#search').value = ''; setFilter('all'); return; }
+    if (button.dataset.liveAction) {
+      button.disabled = true;
+      const sourceId = button.dataset.sourceId;
+      if (button.dataset.liveAction === 'start') await api('/api/live/source/start', {source_id:sourceId});
+      else if (button.dataset.liveAction === 'stop') await api('/api/live/source/stop', {source_id:sourceId});
+      else await api('/api/live/source/rebase', {source_id:sourceId, start_at_end:button.dataset.liveAction === 'rebase-end'});
+      await refresh();
+      notify(`${button.dataset.liveAction.startsWith('rebase') ? 'File source rebased' : `Live source ${button.dataset.liveAction === 'start' ? 'started' : 'stopped'}.`} Incoming records remain subject to review.`);
+      return;
+    }
     if (button.id === 'empty-action') { $('#search').value = ''; $('#source-filter').value = ''; setFilter('all'); }
-    if (button.id === 'previous-page') { page--; renderEvents(); }
-    if (button.id === 'next-page') { page++; renderEvents(); }
-    if (button.id === 'review-next') inspect(state.events.find(isReview).id);
+    if (button.id === 'previous-page') { page--; await refresh(); }
+    if (button.id === 'next-page') { page++; await refresh(); }
+    if (button.id === 'review-next') await inspect(state.events.find(isReview).id);
     if (['refresh','retry'].includes(button.id)) { await refresh(); $('#notice').hidden = true; }
     if (button.id === 'verify') { const result = await api('/api/verify'); notify(result.failed.length ? `${countText(result.failed.length)} failed the original-content check. Affected IDs: ${result.failed.join(', ')}.` : `All ${countText(result.verified)} match their saved original bytes.`, !!result.failed.length); }
-    if (button.id === 'export') { const response = await request('/api/export'); download(await response.blob(),'traceweave-logs.ndjson'); notify('Your reviewed logs have been exported as NDJSON.'); }
+    if (button.id === 'export') { const response = await request('/api/export'); download(await response.blob(),'traceweave-records.ndjson'); notify('All log results have been exported as NDJSON. Raw log contents are excluded.'); }
+    if (button.id === 'delete-workspace') {
+      const warning = 'Delete all workspace records, originals, mappings, and history? This cannot be undone. Your account remains. Previously downloaded or separately exported copies are not deleted.';
+      if (!window.confirm(warning)) return;
+      await api('/api/workspace/delete', {confirm:true});
+      state = {events:[], counts:{normalized:0,needs_mapping:0,drift:0,parsed:0,quarantined:0}, contracts:[], audit:[], targets:[], raw_bytes:0, liveSources:[]};
+      signature = ''; selected = null; filter = 'all'; page = 1;
+      if ($('#detail-dialog').open) $('#detail-dialog').close();
+      renderWorkspace();
+      notify('Workspace data deleted. Your sign-in account remains active.');
+    }
     if (button.id === 'download-raw') download(Uint8Array.from(atob(selected.raw_base64), char => char.charCodeAt(0)), `log-${selected.id}-original.log`);
     if (button.id === 'show-history') { const rows = await api(`/api/history?id=${selected.id}`); $('#history-panel').innerHTML = rows.map(row => `<div class="history-item"><strong>Revision ${row.revision} · ${labels[row.status]}</strong><p>${row.contract_version ? `Field settings version ${row.contract_version}` : 'No approved field settings'}</p><pre>${esc(JSON.stringify(row.canonical,null,2))}</pre></div>`).join(''); }
     if (button.id === 'approve') {
@@ -239,20 +311,28 @@ document.addEventListener('click', async event => {
         mapping[key] = select.dataset.target;
       }
       const result = await api('/api/approve', {source:selected.source,fingerprint:selected.fingerprint,mapping});
-      await refresh(); inspect(selected.id);
+      await refresh(); await inspect(selected.id);
       notify(`Field settings saved. ${countText(result.normalized)} ready to export out of ${countText(result.replayed)} processed.`);
     }
-    if (button.id === 'rollback') { const result = await api('/api/rollback',{source:selected.source,fingerprint:selected.fingerprint}); await refresh(); inspect(selected.id); notify(`Restored settings version ${result.version} and processed ${countText(result.replayed)} again.`); }
+    if (button.id === 'rollback') { const result = await api('/api/rollback',{source:selected.source,fingerprint:selected.fingerprint}); await refresh(); await inspect(selected.id); notify(`Restored settings version ${result.version} and processed ${countText(result.replayed)} again.`); }
   } catch (error) {
     if ($('#detail-dialog').open) { $('#detail-error').textContent = error.message; $('#detail-error').hidden = false; $('#detail-error').scrollIntoView({block:'nearest'}); }
     else notify(error.message,true);
   } finally {
     if (busy) button.disabled = !connected && !['retry','refresh'].includes(button.id);
-    if (busy) { $('#verify').disabled = !connected || !state.events.length; $('#export').disabled = !connected || !state.counts.normalized; }
+    if (busy) { $('#verify').disabled = !connected || !state.events.length; $('#export').disabled = !connected || !state.events.length; }
   }
 });
-$('#search').addEventListener('input', () => { page = 1; renderEvents(); });
-$('#source-filter').addEventListener('change', () => { page = 1; renderEvents(); });
+let searchTimer = null;
+$('#search').addEventListener('input', () => {
+  page = 1;
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => refresh().catch(error => notify(error.message, true)), 250);
+});
+$('#source-filter').addEventListener('change', () => {
+  page = 1;
+  refresh().catch(error => notify(error.message, true));
+});
 $('#log-file').addEventListener('change', () => selectFile($('#log-file').files[0]));
 for (const name of ['dragenter','dragover']) $('#drop-zone').addEventListener(name, event => { event.preventDefault(); $('#drop-zone').classList.add('dragging'); });
 $('#drop-zone').addEventListener('dragleave', () => $('#drop-zone').classList.remove('dragging'));
@@ -262,6 +342,7 @@ $('#import-form').addEventListener('submit', async event => {
   if (importing) return;
   importing = true;
   const button = $('#import-submit'); button.disabled = true; button.textContent = 'Processing…';
+  $('#delete-workspace').disabled = true;
   $('#import-error').hidden = true;
   let added = null;
   try {
@@ -288,9 +369,50 @@ $('#import-form').addEventListener('submit', async event => {
   } catch (error) {
     if (added) notify(`${countText(added.ingested)} were saved, but the display could not refresh. Reconnect to see them; do not upload again.`,true);
     else { $('#import-error').textContent = error.message; $('#import-error').hidden = false; }
-  } finally { importing = false; button.disabled = !connected; button.textContent = 'Add logs →'; }
+  } finally { importing = false; button.disabled = !connected; $('#delete-workspace').disabled = !connected; button.textContent = 'Add logs →'; }
+});
+$('#file-tail-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = form.querySelector('button[type="submit"]');
+  button.disabled = true;
+  try {
+    await api('/api/live/file/start', {
+      source_id:crypto.randomUUID(),
+      source_name:$('#live-file-name').value.trim(),
+      path:$('#live-file-path').value.trim(),
+      start_at_end:$('#live-file-start-end').checked,
+    });
+    form.reset();
+    $('#live-file-start-end').checked = true;
+    await refresh();
+    notify('File tail started. Incoming records remain subject to review.');
+  } catch (error) { notify(error.message, true); }
+  finally { button.disabled = !connected || hosted; }
+});
+$('#tcp-source-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = form.querySelector('button[type="submit"]');
+  button.disabled = true;
+  try {
+    const result = await api('/api/live/tcp/start', {
+      source_id:crypto.randomUUID(),
+      source_name:$('#live-tcp-name').value.trim(),
+      host:$('#live-tcp-host').value.trim(),
+      port:Number($('#live-tcp-port').value),
+      framing:$('#live-tcp-framing').value,
+    });
+    form.reset();
+    $('#live-tcp-host').value = '127.0.0.1';
+    $('#live-tcp-port').value = String(result.source.bound_address.port);
+    await refresh();
+    notify(`TCP syslog listener started on ${result.source.bound_address.host}:${result.source.bound_address.port}. Incoming records remain subject to review.`);
+  } catch (error) { notify(error.message, true); }
+  finally { button.disabled = !connected || hosted; }
 });
 $$('[data-import]').forEach(button => button.disabled = true);
+$$('[data-live-control]').forEach(button => button.disabled = true);
 startWorkspace().catch(error => { document.documentElement.classList.remove('hosted-preload'); $('#boot-screen').hidden = true; setConnection(false); notify(error.message, true); });
 setInterval(() => { if (!document.hidden) refresh().catch(() => {}); }, 10000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh().catch(() => {}); });
@@ -312,6 +434,7 @@ async function startWorkspace() {
   document.documentElement.classList.remove('hosted-preload');
   $('#boot-screen').hidden = true;
   hosted = session.hosted; authenticated = session.authenticated;
+  $('#live-controls').hidden = hosted;
   if (hosted) {
     $('.help-footer').textContent = 'The online service runs in your browser. Free hosting may take a moment to wake up after inactivity.';
     $('#ai-overview small').textContent = 'Check each suggested match before saving. Uncertain fields remain unassigned.';

@@ -54,7 +54,12 @@ class CloudExport:
 
     def pending(self):
         sent = {(r[0], r[1]) for r in self.engine.db.execute("SELECT event_id,revision FROM cloud_receipts WHERE destination=?", (self.url,))}
-        return [r for r in self.engine.export() if (r["id"], r["revision"]) not in sent]
+        return [r for r in self.engine.export(include_originals=True, reviewed_only=True) if (r["id"], r["revision"]) not in sent]
+
+    def reload_workspace_id(self):
+        self.workspace_id = self.engine.db.execute(
+            "SELECT value FROM cloud_settings WHERE key='workspace_id'"
+        ).fetchone()[0]
 
     def status(self):
         return {"enabled": self.enabled, "configured": self.enabled and self.valid,

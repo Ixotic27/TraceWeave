@@ -44,7 +44,8 @@ for review.
    compare them with the device documentation.
 7. Choose the correct source field for each required meaning, then select
    **Save settings & process logs**.
-8. When records are marked **Ready to export**, select **Export ready logs**.
+8. Select **Export all results** to download one NDJSON record per input. Source
+   fields are dynamic; reviewed normalized fields are optional.
 9. Use **Sources** to see the devices you have added and **Activity** to see
    saved field decisions. The record details also let you download the original
    content.
@@ -57,6 +58,29 @@ for review.
 - **Format changed:** a known source sent a different field structure.
 - **Couldn’t process:** the format or a value needs attention; the original is
   still available for inspection.
+- **Parsed:** an unrecognized plain-text record is available as a `message`
+  field without inferred semantics.
+
+The default NDJSON export includes dynamic parsed fields, status, errors, and
+the raw-content SHA-256, plus a `diagnosis` object with any matching error
+signature and recommended next steps. It excludes original raw text and bytes.
+Use the record detail view to download an original separately.
+
+## Application-log explanations
+
+TraceWeave checks each integrity-verified record against a small set of
+deterministic signatures for common full-stack problems, including missing
+dependencies, port conflicts, connection failures, permission or authentication
+errors, HTTP errors, TLS failures, and database locks. Open a record to see the
+matched explanation and suggested checks. If no rule matches, the result says
+so rather than guessing. Structured application records with a message/error
+field are retained as application logs and are not prompted for firewall fields.
+
+These are troubleshooting suggestions, not automatic repairs. Review them
+against the affected service and its surrounding logs before changing code,
+credentials, permissions, or configuration. For best results with application
+logs, ingest one structured JSON or NDJSON event per record; use single-record
+mode for a multiline stack trace that must stay together.
 
 ## What is already included?
 

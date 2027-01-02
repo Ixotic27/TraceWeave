@@ -20,7 +20,7 @@ class LearningTests(unittest.TestCase):
         model=learning.load_model()
         self.assertEqual(model['training']['dataset_sha256'],hashlib.sha256((ROOT/'datasets/model/field_labels.json').read_bytes()).hexdigest())
 
-    # Confirms AI-suggested fields are shown for review but remain hidden from export until approved.
+    # Confirms AI suggestions stay unapproved while dynamic source fields remain exportable.
     def test_unseen_fields_suggested_but_not_exported_without_review(self):
         engine=Engine()
         try:
@@ -28,9 +28,11 @@ class LearningTests(unittest.TestCase):
             self.assertTrue(row['ai_suggestions'])
             self.assertEqual(row['suggested_mapping']['sourceHostIP'],'src_ip')
             self.assertEqual(row['status'],'needs_mapping')
-            self.assertEqual(engine.export(),[])
+            self.assertEqual(engine.export()[0]['status'],'needs_mapping')
+            self.assertNotIn('normalized',engine.export()[0])
             engine.approve(row['source'],row['fingerprint'],row['suggested_mapping'])
-            self.assertEqual(len(engine.export()),1)
+            self.assertEqual(engine.export()[0]['status'],'normalized')
+            self.assertIn('normalized',engine.export()[0])
         finally: engine.close()
 
     # Makes sure alias and ambiguity logic do not overwrite existing canonical mappings.

@@ -5,12 +5,15 @@ on startup. Saved GPU-trained weights provide dependency-free inference here.
 """
 import base64
 import hashlib
+import hmac
 import io
 import json
+import logging
 import os
 import re
 import sqlite3
 import threading
+import time
 import urllib.error
 import urllib.request
 from collections import OrderedDict
@@ -25,6 +28,32 @@ from .server import Handler
 
 TABLES = {"events": 5, "contracts": 5, "results": 4, "audit": 4, "operations": 3}
 MAX_SNAPSHOT = 8 * 1024 * 1024
+METRIC_ROUTES = {
+    "/": "web",
+    "/healthz": "healthz",
+    "/readyz": "readyz",
+    "/internal/metrics": "metrics",
+    "/api/session": "session",
+    "/api/state": "state",
+    "/api/model": "model",
+    "/api/cloud": "cloud",
+    "/api/verify": "verify",
+    "/api/export": "export",
+    "/api/history": "history",
+    "/api/detail": "detail",
+    "/api/ingest": "ingest",
+    "/api/approve": "approve",
+    "/api/rollback": "rollback",
+    "/api/workspace/delete": "workspace_delete",
+    "/api/auth/login": "auth_login",
+    "/api/auth/signup": "auth_signup",
+    "/api/auth/recover": "auth_recover",
+    "/api/auth/reset": "auth_reset",
+    "/api/auth/logout": "auth_logout",
+    "/api/auth/google": "auth_google",
+    "/api/auth/google/callback": "auth_google_callback",
+}
+OPERATION_LOG = logging.getLogger("traceweave.operations")
 COOKIE = "__Host-traceweave"
 # Cross-origin cookie attribute: SameSite=None is needed when the front-end
 # is served from a different origin (GitHub Pages) than the API (Render).
@@ -33,6 +62,73 @@ CROSS_SITE_COOKIE = "; SameSite=None"
 
 def b64url(value):
     return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
+
+
+def process_memory_bytes():
+    try:
+        with open("/proc/self/status", encoding="ascii") as status_file:
+            for line in status_file:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+class OperationalMetrics:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.started_at = time.monotonic()
+        self.requests = {}
+        self.dependencies = {}
+
+    def record_request(self, method, path, status, duration_ms):
+        route = METRIC_ROUTES.get(path, "other")
+        status_class = f"{status // 100}xx"
+        key = (method, route, status_class)
+        with self.lock:
+            metric = self.requests.setdefault(key, {"count": 0, "total_ms": 0.0, "max_ms": 0.0})
+            metric["count"] += 1
+            metric["total_ms"] += duration_ms
+            metric["max_ms"] = max(metric["max_ms"], duration_ms)
+
+    def record_dependency(self, name, available, duration_ms):
+        with self.lock:
+            metric = self.dependencies.setdefault(
+                name, {"requests": 0, "unavailable": 0, "total_ms": 0.0, "max_ms": 0.0}
+            )
+            metric["requests"] += 1
+            metric["unavailable"] += int(not available)
+            metric["total_ms"] += duration_ms
+            metric["max_ms"] = max(metric["max_ms"], duration_ms)
+
+    def snapshot(self):
+        with self.lock:
+            requests = [
+                {
+                    "method": method,
+                    "route": route,
+                    "status_class": status_class,
+                    **values,
+                    "average_ms": round(values["total_ms"] / values["count"], 2),
+                    "max_ms": round(values["max_ms"], 2),
+                }
+                for (method, route, status_class), values in sorted(self.requests.items())
+            ]
+            dependencies = {
+                name: {
+                    **values,
+                    "average_ms": round(values["total_ms"] / values["requests"], 2),
+                    "max_ms": round(values["max_ms"], 2),
+                }
+                for name, values in self.dependencies.items()
+            }
+        return {
+            "uptime_seconds": round(time.monotonic() - self.started_at, 1),
+            "process_memory_bytes": process_memory_bytes(),
+            "requests": requests,
+            "dependencies": dependencies,
+        }
 
 
 class RemoteError(Exception):
@@ -50,20 +146,60 @@ class Store:
         self.url, self.key = url, public_key
         self.cache = OrderedDict()
         self.lock = threading.Lock()
+        self.readiness_lock = threading.Lock()
+        self.readiness_checked_at = 0.0
+        self.readiness_result = None
+
+    def _probe(self, path):
+        request = urllib.request.Request(
+            self.url + path,
+            headers={"apikey": self.key, "Accept": "application/json"},
+        )
+        started = time.monotonic()
+        available = False
+        try:
+            with urllib.request.build_opener(NoRedirect()).open(request, timeout=2) as response:
+                response.read(2048)
+                available = True
+        except (urllib.error.URLError, TimeoutError, OSError):
+            pass
+        finally:
+            metrics = getattr(self, "metrics", None)
+            if metrics:
+                service = "supabase_auth" if path.startswith("/auth/") else "supabase_rest"
+                metrics.record_dependency(service, available, (time.monotonic() - started) * 1000)
+        return available
+
+    def check_readiness(self):
+        with self.readiness_lock:
+            now = time.monotonic()
+            if self.readiness_result is not None and now - self.readiness_checked_at < 15:
+                return self.readiness_result
+            self.readiness_result = (
+                self._probe("/auth/v1/health")
+                and self._probe("/rest/v1/")
+            )
+            self.readiness_checked_at = now
+            return self.readiness_result
 
     def request(self, path, token=None, body=None, method=None):
         headers = {"apikey": self.key, "Content-Type": "application/json"}
         if token:
             headers["Authorization"] = "Bearer " + token
+        encoded_body = None if body is None else (body if isinstance(body, bytes) else json.dumps(body).encode())
         req = urllib.request.Request(self.url + path, headers=headers,
-            data=None if body is None else json.dumps(body).encode(), method=method)
+            data=encoded_body, method=method)
+        started = time.monotonic()
+        available = False
         try:
             with urllib.request.build_opener(NoRedirect()).open(req, timeout=20) as response:
+                available = response.status < 500
                 raw = response.read(MAX_SNAPSHOT * 2 + 1)
                 if len(raw) > MAX_SNAPSHOT * 2:
                     raise RemoteError("Workspace response exceeded its size limit")
                 return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as exc:
+            available = exc.code < 500
             if exc.code in (401, 403):
                 raise RemoteError("Please sign in again to open your workspace.", 401) from None
             if exc.code == 409:
@@ -75,6 +211,11 @@ class Store:
             raise RemoteError("Cloud storage is temporarily unavailable. Refresh before retrying an upload.") from None
         except (urllib.error.URLError, TimeoutError, OSError):
             raise RemoteError("Cannot reach cloud storage. Refresh before retrying an upload.") from None
+        finally:
+            metrics = getattr(self, "metrics", None)
+            if metrics:
+                service = "supabase_auth" if path.startswith("/auth/") else "supabase_rest"
+                metrics.record_dependency(service, available, (time.monotonic() - started) * 1000)
 
     def load(self, token, owner):
         # RLS scopes both requests using the authenticated user, never a supplied owner ID.
@@ -84,7 +225,10 @@ class Store:
             cached = self.cache.get(owner)
             if cached and cached[0] == revision:
                 self.cache.move_to_end(owner)
-                return revision, json.loads(cached[1])
+                snapshot_data = cached[1]
+                if isinstance(snapshot_data, str):
+                    snapshot_data = json.loads(snapshot_data)
+                return revision, snapshot_data
         if not revision:
             return 0, {}
         rows = self.request("/rest/v1/traceweave_workspaces?select=revision,snapshot&limit=1", token)
@@ -95,19 +239,42 @@ class Store:
         return row["revision"], row["snapshot"]
 
     def remember(self, owner, revision, snapshot):
-        encoded = json.dumps(snapshot)
         with self.lock:
-            self.cache[owner] = (revision, encoded)
+            self.cache[owner] = (revision, snapshot)
             self.cache.move_to_end(owner)
-            while sum(len(value[1]) for value in self.cache.values()) > 16 * 1024 * 1024 or len(self.cache) > 16:
+            while len(self.cache) > 8:
+                self.cache.popitem(last=False)
+            while self.cache:
+                cached_bytes = sum(
+                    len(json.dumps(value[1], separators=(",", ":")).encode("utf-8"))
+                    if isinstance(value[1], dict)
+                    else len(str(value[1]).encode("utf-8"))
+                    for value in self.cache.values()
+                )
+                if cached_bytes <= 8 * 1024 * 1024:
+                    break
                 self.cache.popitem(last=False)
 
     def save(self, token, owner, revision, snapshot):
-        if len(json.dumps(snapshot).encode()) > MAX_SNAPSHOT:
+        snapshot_bytes = json.dumps(snapshot, separators=(",", ":")).encode("utf-8")
+        if len(snapshot_bytes) > MAX_SNAPSHOT:
             raise RemoteError("Workspace is full (8 MB including originals and review history). Export your records before adding more.", 413)
-        next_revision = self.request("/rest/v1/rpc/traceweave_save", token,
-            {"expected_revision": revision, "new_snapshot": snapshot})
+        request_body = (
+            b'{"expected_revision":' + str(revision).encode("ascii")
+            + b',"new_snapshot":' + snapshot_bytes + b"}"
+        )
+        next_revision = self.request("/rest/v1/rpc/traceweave_save", token, request_body)
         self.remember(owner, next_revision, snapshot)
+
+    def delete(self, token, owner, revision):
+        if type(revision) is not int or revision < 0:
+            raise ValueError("Workspace revision is invalid")
+        deleted = self.request("/rest/v1/rpc/traceweave_delete", token,
+            {"expected_revision": revision})
+        if deleted is not True:
+            raise RemoteError("Workspace deletion was not confirmed by storage.")
+        with self.lock:
+            self.cache.pop(owner, None)
 
 
 def restore(snapshot):
@@ -150,6 +317,10 @@ class HostedHandler(Handler):
         self.request.settimeout(30)
         super().setup()
 
+    def send_response(self, code, message=None):
+        self.response_status = code
+        super().send_response(code, message)
+
     @property
     def engine(self):
         return self.workspace_engine
@@ -161,8 +332,6 @@ class HostedHandler(Handler):
             return True
         gh = getattr(self.server, "github_pages_origin", None)
         if gh and origin == gh:
-            return True
-        if re.fullmatch(r"https://[a-zA-Z0-9-]+\.github\.io", origin):
             return True
         return False
 
@@ -267,16 +436,32 @@ class HostedHandler(Handler):
         self.dispatch(True)
 
     def dispatch(self, mutation):
+        started = time.monotonic()
+        path = urlparse(self.path).path
+        self.response_status = 500
         self.connection.settimeout(30)
         self.workspace_engine = None
         self.capture = False
-        path = urlparse(self.path).path
         try:
             # Render probes contain no account information and do not need an origin.
             if path == "/healthz" and not mutation:
                 return self.send({"status": "ok"})
+            if path == "/readyz" and not mutation:
+                ready = self.server.store.check_readiness()
+                return self.send(
+                    {"status": "ready" if ready else "not_ready"},
+                    200 if ready else 503,
+                )
             if not self.local_request():
                 return self.send({"error": "This request must come from the TraceWeave website."}, 403)
+            if not mutation and path == "/internal/metrics":
+                metrics_token = getattr(self.server, "metrics_token", "")
+                if not metrics_token:
+                    return self.send({"error": "Not found"}, 404)
+                expected = "Bearer " + metrics_token
+                if not hmac.compare_digest(self.headers.get("Authorization", ""), expected):
+                    return self.send({"error": "Metrics authorization required"}, 401)
+                return self.send(self.server.metrics.snapshot())
             if not mutation and path in ("/", "/app.js", "/preload.js", "/style.css", "/privacy.html", "/terms.html") and not (path == "/" and parse_qs(urlparse(self.path).query).get("code")):
                 return super().do_GET()
             if mutation and path == "/api/auth/logout":
@@ -312,7 +497,8 @@ class HostedHandler(Handler):
                             return_url = target
                     except Exception:
                         pass
-                if not state or not verifier or (query.get("state") and state.value != query["state"][0]) or not query.get("code"):
+                callback_state = query.get("state", [])
+                if not state or not verifier or len(callback_state) != 1 or state.value != callback_state[0] or not query.get("code"):
                     error_target = "/?auth_error=oauth"
                     if return_url != "/":
                         sep = "&" if "?" in return_url else "?"
@@ -386,7 +572,7 @@ class HostedHandler(Handler):
                     "mode": "All workspace data is saved automatically to your private Supabase workspace."})
             if path == "/api/model" and not mutation:
                 return super().do_GET()
-            allowed = {"/api/ingest", "/api/approve", "/api/rollback"} if mutation else {"/api/state", "/api/verify", "/api/export", "/api/history"}
+            allowed = {"/api/ingest", "/api/approve", "/api/rollback", "/api/workspace/delete"} if mutation else {"/api/state", "/api/verify", "/api/export", "/api/history", "/api/detail"}
             if path not in allowed:
                 return self.send({"error": "Not found"}, 404)
             body = None
@@ -410,6 +596,9 @@ class HostedHandler(Handler):
                 self.capture = False
                 data, status, kwargs = self.captured
                 if status == 200:
+                    if path == "/api/workspace/delete":
+                        self.server.store.delete(token, user["id"], revision)
+                        return self.send(data, status, **kwargs)
                     if len(self.engine.latest()) > 1000:
                         raise RemoteError("Online workspace limit: 1,000 logs. This upload was not saved.", 413)
                     with self.engine.db:
@@ -427,6 +616,16 @@ class HostedHandler(Handler):
         finally:
             if self.workspace_engine is not None:
                 self.workspace_engine.close()
+            duration_ms = (time.monotonic() - started) * 1000
+            status = self.response_status
+            self.server.metrics.record_request(self.command, path, status, duration_ms)
+            OPERATION_LOG.info(json.dumps({
+                "event": "http_request",
+                "method": self.command,
+                "route": METRIC_ROUTES.get(path, "other"),
+                "status": status,
+                "duration_ms": round(duration_ms, 2),
+            }, separators=(",", ":")))
 
 
 class HostedServer(ThreadingHTTPServer):
@@ -438,9 +637,15 @@ class HostedServer(ThreadingHTTPServer):
     github_pages_origin = ""
     google_enabled = False
 
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True):
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate)
+        self.metrics = OperationalMetrics()
+        self.metrics_token = ""
+
     def process_request(self, request, client_address):
         if not self.slots.acquire(blocking=False):
             request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+            self.metrics.record_request("UNKNOWN", "other", 503, 0)
             self.shutdown_request(request)
             return
         try:
@@ -457,6 +662,7 @@ class HostedServer(ThreadingHTTPServer):
 
 
 def main():
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     public_host = os.environ.get("RENDER_EXTERNAL_HOSTNAME", "")
     if not re.fullmatch(r"[a-z0-9-]+\.onrender\.com", public_host):
         raise SystemExit("RENDER_EXTERNAL_HOSTNAME is required; use traceweave.server for local work")
@@ -466,6 +672,8 @@ def main():
     server.origin = "https://" + public_host
     server.github_pages_origin = os.environ.get("GITHUB_PAGES_ORIGIN", "https://ixotic27.github.io")
     server.store = store
+    server.store.metrics = server.metrics
+    server.metrics_token = os.environ.get("TRACEWEAVE_METRICS_TOKEN", "")
     server.google_enabled = os.environ.get("TRACEWEAVE_GOOGLE_ENABLED") == "1"
     print("TraceWeave online service ready", flush=True)
     info = model_info()

@@ -80,6 +80,23 @@ class CloudTests(unittest.TestCase):
         other = CloudExport(self.engine,{**self.cloud.config,'SUPABASE_URL':'https://zyxwvutsrqponmlkjihg.supabase.co'})
         self.assertEqual(len(other.pending()),1)
 
+    def test_workspace_clear_resets_receipts_and_export_identity(self):
+        self.reviewed()
+        old_workspace_id = self.cloud.workspace_id
+        self.cloud.sync(True)
+
+        self.engine.clear()
+        self.cloud.reload_workspace_id()
+
+        self.assertNotEqual(self.cloud.workspace_id, old_workspace_id)
+        self.assertEqual(self.engine.db.execute('SELECT COUNT(*) FROM cloud_receipts').fetchone()[0], 0)
+        self.assertEqual(self.cloud.pending(), [])
+        self.reviewed()
+        self.cloud.sync(True)
+        sent = json.loads(self.cloud.opener.open.call_args.args[0].data)
+        self.assertEqual(sent[0]['workspace_id'], self.cloud.workspace_id)
+        self.assertNotEqual(sent[0]['workspace_id'], old_workspace_id)
+
     # Checks batch sizing limits and rejects redirect-based destination hijacking.
     def test_batch_is_bounded_and_redirect_is_refused(self):
         self.reviewed()
@@ -92,6 +109,6 @@ class CloudTests(unittest.TestCase):
     def test_byte_integrity_failure_stops_send(self):
         self.reviewed()
         original_export = self.engine.export
-        self.engine.export = lambda: [{**r,'raw_sha256':'0'*64} for r in original_export()]
+        self.engine.export = lambda **kwargs: [{**r,'raw_sha256':'0'*64} for r in original_export(**kwargs)]
         with self.assertRaises(ValueError): self.cloud.sync(True)
         self.cloud.opener.open.assert_not_called()
