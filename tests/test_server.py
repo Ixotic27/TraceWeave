@@ -3,8 +3,12 @@ import base64
 import hashlib
 import json
 import os
+import socket
 import subprocess
 import sys
+import tempfile
+import time
+import uuid
 import unittest
 from pathlib import Path
 
@@ -44,6 +48,93 @@ class ServerTests(unittest.TestCase):
             status, body = self.request("GET", path)
             self.assertEqual(status,200)
             self.assertTrue(body)
+        status, body = self.request("GET", "/")
+        self.assertIn(b"live-controls", body)
+        self.assertIn(b"unauthenticated plain text", body)
+
+    def test_local_file_source_is_persisted_stopped_and_review_gated(self):
+        source_id = "file:" + uuid.uuid4().hex
+        source_name = "File source " + uuid.uuid4().hex[:8]
+        raw = b"src=192.0.2.31 dst=198.51.100.32 action=deny\n"
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1] / "data") as temp:
+            path = Path(temp) / "firewall.log"
+            path.write_bytes(raw)
+            status, body = self.request("POST", "/api/live/file/start", {
+                "source_id":source_id,
+                "source_name":source_name,
+                "path":str(path),
+                "start_at_end":False,
+            })
+            self.assertEqual(status, 200, body)
+            self.assertEqual(json.loads(body)["source"]["status"], "running")
+
+            deadline = time.monotonic() + 5
+            rows = []
+            while time.monotonic() < deadline:
+                _, body = self.request("GET", "/api/state")
+                rows = [row for row in json.loads(body)["events"] if row["source"] == source_name]
+                if rows:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["status"], "needs_mapping")
+
+            status, body = self.request("POST", "/api/live/source/stop", {"source_id":source_id})
+            self.assertEqual(status, 200, body)
+            listed = json.loads(body)["sources"]
+            source = next(item for item in listed if item["source_id"] == source_id)
+            self.assertEqual(source["status"], "stopped")
+            self.assertEqual(source["counters"]["retained"], 1)
+
+            status, body = self.request("POST", "/api/live/source/start", {"source_id":source_id})
+            self.assertEqual(status, 200, body)
+            time.sleep(0.6)
+            _, body = self.request("GET", "/api/state")
+            rows = [row for row in json.loads(body)["events"] if row["source"] == source_name]
+            self.assertEqual(len(rows), 1)
+            self.request("POST", "/api/live/source/stop", {"source_id":source_id})
+
+    def test_tcp_source_is_loopback_capable_and_review_gated(self):
+        source_id = "tcp:" + uuid.uuid4().hex
+        source_name = "TCP source " + uuid.uuid4().hex[:8]
+        status, body = self.request("POST", "/api/live/tcp/start", {
+            "source_id":source_id,
+            "source_name":source_name,
+            "host":"127.0.0.1",
+            "port":0,
+            "framing":"newline",
+        })
+        self.assertEqual(status, 200, body)
+        listener = json.loads(body)["source"]["bound_address"]
+        self.assertEqual(listener["host"], "127.0.0.1")
+        with socket.create_connection((listener["host"], listener["port"]), timeout=3) as connection:
+            connection.sendall(b"src=192.0.2.41 dst=198.51.100.42 action=deny\n")
+
+        deadline = time.monotonic() + 5
+        rows = []
+        while time.monotonic() < deadline:
+            _, body = self.request("GET", "/api/state")
+            rows = [row for row in json.loads(body)["events"] if row["source"] == source_name]
+            if rows:
+                break
+            time.sleep(0.05)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "needs_mapping")
+
+        status, body = self.request("POST", "/api/live/source/stop", {"source_id":source_id})
+        self.assertEqual(status, 200, body)
+        source = next(item for item in json.loads(body)["sources"] if item["source_id"] == source_id)
+        self.assertEqual(source["status"], "stopped")
+        self.assertEqual(source["counters"]["retained"], 1)
+
+    def test_live_source_mutations_reject_cross_origin_requests(self):
+        status, _ = self.request("POST", "/api/live/file/start", {
+            "source_id":"cross-origin",
+            "source_name":"Cross origin",
+            "path":"C:\\logs\\firewall.log",
+        }, {"Origin":"https://untrusted.example"})
+        self.assertEqual(status, 403)
+        self.assertEqual(self.request("GET", "/api/live/sources")[0], 200)
 
     def test_state_supports_bounded_pagination_and_filters(self):
         for index in range(30):

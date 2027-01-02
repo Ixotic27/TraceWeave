@@ -10,7 +10,7 @@ Updated 20 September 2026. This page distinguishes delivered functionality from 
 
 ## Current status
 
-The local application implements raw retention, constrained format parsers, source-mapping review, structural drift detection, replay, rollback, provenance and validated NDJSON export. On September 20 the interface was simplified around real uploads, review and export; sample records, sample controls, evaluation UI and simulated responses were removed. The visible workspace refreshes every 10 seconds. Direct collection from devices is still future work. See the updated verification report for current checks. Real vendor coverage, full OCSF conformance and a measured 10x advantage are not established.
+The local application implements raw retention, constrained format parsers, source-mapping review, structural drift detection, replay, rollback, provenance and validated NDJSON export. On September 20 the interface was simplified around real uploads, review and export; sample records, sample controls, evaluation UI and simulated responses were removed. The visible workspace refreshes every 10 seconds. Local file-tail and TCP syslog collection now have user-facing, opt-in lifecycle controls; managed device integrations and remote authenticated collectors remain future work. See the updated verification report for current checks. Real vendor coverage, full OCSF conformance and a measured 10x advantage are not established.
 
 ## Build priorities
 
@@ -21,7 +21,7 @@ September 20 checkpoint: initial FortiGate/pfSense/Suricata profiles and event-s
 | 1 | Add and verify FortiGate traffic, pfSense filterlog, and Suricata event adapters | Source samples and documented expected meanings pass independent field checks; unsupported event types are explicit |
 | Delivered | Event-specific schema requirements and initial GPU field model | Semantic regression checks pass; model evidence and authored holdout limits are in MODEL_CARD.md |
 | 1 | Add pinned OCSF export and schema validation | Validate against the selected release and event classes; preserve raw/unmapped data |
-| 2 | Add one live local ingestion path | File tail or TCP syslog feeds the app, handles incomplete records, survives restart and accounts for retained/rejected input |
+| Delivered | Add user-facing live-source controls and lifecycle | File and TCP sources have local start/stop/status/rebase controls; definitions persist without auto-start; records remain review-gated; TCP defaults to loopback and reconnect-level exactly-once delivery is not claimed |
 | 2 | Strengthen drift and malformed-input validation | Exercise real field/version variation, escaped values, arrays, timestamps, optional fields and same-shaped semantic changes |
 | 2 | Run an independent benchmark | Separate development and evaluation source/version sets; measure field correctness, coverage, review time and durable replay/ingest throughput |
 | 2 | Complete packaging and submission artifacts | Verify offline startup on a clean target machine; produce the two-page architecture PDF, five slides, two-minute video and source repository |

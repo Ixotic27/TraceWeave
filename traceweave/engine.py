@@ -236,6 +236,9 @@ class Engine:
         CREATE TABLE IF NOT EXISTS contracts(source TEXT NOT NULL, fingerprint TEXT NOT NULL, version INTEGER NOT NULL, mapping TEXT NOT NULL, active INTEGER NOT NULL, PRIMARY KEY(source,fingerprint,version));
         CREATE TABLE IF NOT EXISTS results(id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL, revision INTEGER NOT NULL, payload TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, at TEXT NOT NULL, action TEXT NOT NULL, details TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS live_ingest_sources(source_id TEXT PRIMARY KEY, source_name TEXT NOT NULL, checkpoint TEXT, updated TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS live_ingest_receipts(source_id TEXT NOT NULL, record_key TEXT NOT NULL, event_id INTEGER NOT NULL, checkpoint TEXT NOT NULL, raw_sha256 TEXT NOT NULL, PRIMARY KEY(source_id,record_key));
+        CREATE TABLE IF NOT EXISTS live_source_configs(source_id TEXT PRIMARY KEY, kind TEXT NOT NULL, config TEXT NOT NULL, updated TEXT NOT NULL);
         """)
 
     def close(self):
@@ -249,7 +252,7 @@ class Engine:
                     "SELECT name FROM sqlite_master WHERE type='table'"
                 )
             }
-            for table in ("results", "events", "contracts", "audit", "operations", "cloud_receipts"):
+            for table in ("results", "events", "contracts", "audit", "operations", "cloud_receipts", "live_ingest_receipts", "live_ingest_sources", "live_source_configs"):
                 if table in tables:
                     self.db.execute(f"DELETE FROM {table}")
             if "cloud_settings" in tables:
@@ -286,6 +289,192 @@ class Engine:
                 else:
                     results.append(self.process(cur.lastrowid, parse_context))
         return results
+
+    def ingest_live(self, source_id, source, record_key, raw, checkpoint):
+        if not isinstance(source_id, str) or not source_id.strip() or len(source_id) > 128:
+            raise ValueError("Live source ID must be 1..128 characters")
+        if not isinstance(record_key, str) or not record_key.strip() or len(record_key) > 256:
+            raise ValueError("Live record key must be 1..256 characters")
+        if not isinstance(source, str) or not source.strip() or source != source.strip() or len(source) > 100:
+            raise ValueError("Source must be 1..100 characters")
+        if not isinstance(raw, (bytes, bytearray, memoryview)):
+            raise TypeError("Records must be bytes-like")
+        raw = bytes(raw)
+        if not raw or len(raw) > 262144:
+            raise ValueError("Live record must be 1 byte to 256 KiB")
+        checkpoint_json = json.dumps(checkpoint, separators=(",", ":"), allow_nan=False)
+        if len(checkpoint_json.encode("utf-8")) > 8192:
+            raise ValueError("Live source checkpoint exceeds 8 KiB")
+
+        with self.db:
+            self.db.execute(
+                "INSERT OR IGNORE INTO live_ingest_sources(source_id,source_name,checkpoint,updated) VALUES(?,?,NULL,?)",
+                (source_id, source, now()),
+            )
+            registered = self.db.execute(
+                "SELECT source_name FROM live_ingest_sources WHERE source_id=?",
+                (source_id,),
+            ).fetchone()
+            if registered["source_name"] != source:
+                raise ValueError("Live source ID is already registered with a different source name")
+
+            receipt = self.db.execute(
+                "SELECT event_id,checkpoint,raw_sha256 FROM live_ingest_receipts WHERE source_id=? AND record_key=?",
+                (source_id, record_key),
+            ).fetchone()
+            if receipt:
+                if receipt["checkpoint"] != checkpoint_json:
+                    raise ValueError("Live record key was reused with a different checkpoint")
+                if receipt["raw_sha256"] != digest(raw):
+                    raise ValueError("Live record key was reused with different record bytes")
+                return None, True
+
+            cur = self.db.execute(
+                "INSERT INTO events(source,raw,sha256,created) VALUES(?,?,?,?)",
+                (source, raw, digest(raw), now()),
+            )
+            result = self.process(cur.lastrowid)
+            self.db.execute(
+                "INSERT INTO live_ingest_receipts(source_id,record_key,event_id,checkpoint,raw_sha256) VALUES(?,?,?,?,?)",
+                (source_id, record_key, cur.lastrowid, checkpoint_json, digest(raw)),
+            )
+            self.db.execute(
+                "UPDATE live_ingest_sources SET checkpoint=?,updated=? WHERE source_id=?",
+                (checkpoint_json, now(), source_id),
+            )
+        return result, False
+
+    def initialize_live_source(self, source_id, source, checkpoint):
+        if not isinstance(source_id, str) or not source_id.strip() or len(source_id) > 128:
+            raise ValueError("Live source ID must be 1..128 characters")
+        if not isinstance(source, str) or not source.strip() or source != source.strip() or len(source) > 100:
+            raise ValueError("Source must be 1..100 characters")
+        checkpoint_json = json.dumps(checkpoint, separators=(",", ":"), allow_nan=False)
+        if len(checkpoint_json.encode("utf-8")) > 8192:
+            raise ValueError("Live source checkpoint exceeds 8 KiB")
+        with self.db:
+            cursor = self.db.execute(
+                "INSERT OR IGNORE INTO live_ingest_sources(source_id,source_name,checkpoint,updated) VALUES(?,?,?,?)",
+                (source_id, source, checkpoint_json, now()),
+            )
+            row = self.db.execute(
+                "SELECT source_name FROM live_ingest_sources WHERE source_id=?",
+                (source_id,),
+            ).fetchone()
+            if row["source_name"] != source:
+                raise ValueError("Live source ID is already registered with a different source name")
+            if cursor.rowcount:
+                self.audit(
+                    "live_source_initialized",
+                    {
+                        "source_id": source_id,
+                        "source_name": source,
+                        "checkpoint_kind": checkpoint.get("kind") if isinstance(checkpoint, dict) else None,
+                        "initial_offset": checkpoint.get("offset") if isinstance(checkpoint, dict) else None,
+                    },
+                )
+        return self.live_source_state(source_id)
+
+    def rebase_live_source(self, source_id, source, expected_checkpoint, checkpoint):
+        if not isinstance(source_id, str) or not source_id.strip() or len(source_id) > 128:
+            raise ValueError("Live source ID must be 1..128 characters")
+        if not isinstance(source, str) or not source.strip() or source != source.strip() or len(source) > 100:
+            raise ValueError("Source must be 1..100 characters")
+        expected_json = json.dumps(expected_checkpoint, separators=(",", ":"), allow_nan=False)
+        checkpoint_json = json.dumps(checkpoint, separators=(",", ":"), allow_nan=False)
+        if max(len(expected_json.encode("utf-8")), len(checkpoint_json.encode("utf-8"))) > 8192:
+            raise ValueError("Live source checkpoint exceeds 8 KiB")
+        with self.db:
+            row = self.db.execute(
+                "SELECT source_name,checkpoint FROM live_ingest_sources WHERE source_id=?",
+                (source_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError("Live source is not initialized")
+            if row["source_name"] != source:
+                raise ValueError("Live source ID is already registered with a different source name")
+            if row["checkpoint"] != expected_json:
+                raise RuntimeError("Live source checkpoint changed; reload it before rebasing")
+            self.db.execute(
+                "UPDATE live_ingest_sources SET checkpoint=?,updated=? WHERE source_id=?",
+                (checkpoint_json, now(), source_id),
+            )
+            previous = json.loads(row["checkpoint"]) if row["checkpoint"] is not None else {}
+            updated = json.loads(checkpoint_json)
+            self.audit(
+                "live_source_rebased",
+                {
+                    "source_id": source_id,
+                    "old_offset": previous.get("offset"),
+                    "new_offset": updated.get("offset"),
+                    "old_generation": previous.get("generation"),
+                    "new_generation": updated.get("generation"),
+                },
+            )
+        return self.live_source_state(source_id)
+
+    def live_source_state(self, source_id):
+        if not isinstance(source_id, str) or not source_id.strip() or len(source_id) > 128:
+            raise ValueError("Live source ID must be 1..128 characters")
+        row = self.db.execute(
+            "SELECT source_id,source_name,checkpoint,updated FROM live_ingest_sources WHERE source_id=?",
+            (source_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        state = dict(row)
+        state["checkpoint"] = json.loads(state["checkpoint"]) if state["checkpoint"] is not None else None
+        return state
+
+    def save_live_source_config(self, source_id, kind, config):
+        if not isinstance(source_id, str) or not source_id.strip() or len(source_id) > 128:
+            raise ValueError("Live source ID must be 1..128 characters")
+        if kind not in ("file", "tcp"):
+            raise ValueError("Live source kind must be file or tcp")
+        if not isinstance(config, dict) or not isinstance(config.get("source_name"), str):
+            raise ValueError("Live source configuration must include a source name")
+        if not config["source_name"].strip() or config["source_name"] != config["source_name"].strip():
+            raise ValueError("Source name must be 1..100 characters")
+        if len(config["source_name"]) > 100:
+            raise ValueError("Source name must be 1..100 characters")
+        config_json = json.dumps(config, separators=(",", ":"), allow_nan=False)
+        if len(config_json.encode("utf-8")) > 8192:
+            raise ValueError("Live source configuration exceeds 8 KiB")
+        with self.db:
+            prior = self.db.execute(
+                "SELECT kind FROM live_source_configs WHERE source_id=?",
+                (source_id,),
+            ).fetchone()
+            if prior and prior["kind"] != kind:
+                raise ValueError("Live source ID is already configured for a different source kind")
+            registered = self.db.execute(
+                "SELECT source_name FROM live_ingest_sources WHERE source_id=?",
+                (source_id,),
+            ).fetchone()
+            if registered and registered["source_name"] != config["source_name"]:
+                raise ValueError("Live source ID is already registered with a different source name")
+            self.db.execute(
+                "INSERT OR REPLACE INTO live_source_configs(source_id,kind,config,updated) VALUES(?,?,?,?)",
+                (source_id, kind, config_json, now()),
+            )
+        return {
+            "source_id": source_id,
+            "kind": kind,
+            "config": config,
+        }
+
+    def live_source_configs(self):
+        return [
+            {
+                "source_id": row["source_id"],
+                "kind": row["kind"],
+                "config": json.loads(row["config"]),
+                "updated": row["updated"],
+            }
+            for row in self.db.execute(
+                "SELECT source_id,kind,config,updated FROM live_source_configs ORDER BY source_id"
+            )
+        ]
 
     def process(self, event_id, parse_context=None):
         row = self.db.execute("SELECT * FROM events WHERE id=?", (event_id,)).fetchone()

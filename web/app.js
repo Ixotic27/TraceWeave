@@ -5,7 +5,7 @@ const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp
 const labels = {normalized:'Ready to export', needs_mapping:'Needs review', drift:'Format changed', parsed:'Parsed', quarantined:'Couldn’t process'};
 const fieldNames = {src_ip:'Source IP', dst_ip:'Destination IP', action:'Action', src_port:'Source port', dst_port:'Destination port', protocol:'Protocol', timestamp:'Time'};
 const fieldHelp = {src_ip:'Where traffic came from', dst_ip:'Where traffic was going', action:'Whether the device allowed or denied traffic', src_port:'Port used by the sender', dst_port:'Port on the receiving device', protocol:'TCP, UDP, ICMP, or ICMPv6', timestamp:'Date and time, including timezone'};
-let state = {events:[], counts:{}, contracts:[], audit:[], targets:[]};
+let state = {events:[], counts:{}, contracts:[], audit:[], targets:[], liveSources:[]};
 let connected = false, loaded = false, refreshing = null, signature = '', filter = 'all', page = 1, selected = null, inputMethod = 'file', chosenFile = null;
 let importing = false;
 let hosted = location.hostname.endsWith('.onrender.com'), authenticated = !hosted;
@@ -33,6 +33,7 @@ function setConnection(ok) {
   $('#export').disabled = !ok || !state.events.length;
   $('#import-submit').disabled = !ok || importing;
   $('#delete-workspace').disabled = !ok || importing;
+  $$('[data-live-control]').forEach(button => button.disabled = !ok || hosted);
   if ($('#approve')) $('#approve').disabled = !ok;
   if ($('#rollback')) $('#rollback').disabled = !ok;
 }
@@ -76,12 +77,17 @@ async function refresh() {
     });
     const next = await api(`/api/state?${params}`);
     if (!Array.isArray(next.events) || !next.counts) throw new Error('Unexpected workspace response.');
-    state = next; loaded = true;
+    state = {...next, liveSources:state.liveSources || []}; loaded = true;
+    if (!hosted) {
+      const live = await api('/api/live/sources');
+      if (!Array.isArray(live.sources)) throw new Error('Unexpected live-source response.');
+      state.liveSources = live.sources;
+    } else state.liveSources = [];
     const nextSignature = JSON.stringify([next.events.map(row => [row.id,row.revision]), next.contracts, next.audit]);
     if (nextSignature !== signature) {
       signature = nextSignature;
       renderWorkspace();
-    }
+    } else renderLiveSources();
     setConnection(true);
     $('#last-updated').textContent = `Updated ${new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'})} · refreshes every 10s`;
   })();
@@ -138,6 +144,29 @@ function renderSources() {
     const rules = state.contracts.filter(rule => rule.source === source && rule.active);
     return `<article class="source-card"><div class="source-card-heading"><span class="source-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 4.5h14v15H5z"/><path d="M8 8h8M8 12h8M8 16h5"/></svg></span><h2>${esc(source)}</h2></div><p>${stat.formats.map(esc).join(' · ')}</p><div class="source-stats"><div><strong>${number(stat.count)}</strong><span>Logs added</span></div><div><strong>${number(ready)}</strong><span>Ready to export</span></div><div><strong>${number(review)}</strong><span>Need review</span></div></div><div class="source-card-footer"><span>${rules.length ? `${countText(rules.length, 'format')} reviewed` : 'Field review needed'}</span><button class="button" data-source="${esc(source)}">View logs →</button></div>${rules.length ? `<details><summary>Saved field settings</summary>${rules.map(rule => `<div class="saved-rule"><strong>Settings version ${rule.version}</strong><dl>${Object.entries(JSON.parse(rule.mapping)).map(([key,target]) => `<div><dt>${esc(fieldNames[target])}</dt><dd>${esc(key)}</dd></div>`).join('')}</dl></div>`).join('')}</details>` : ''}</article>`;
   }).join('') : '<div class="plain-empty"><span aria-hidden="true" class="empty-icon"><svg viewBox="0 0 24 24"><path d="M5 4.5h14v15H5z"/><path d="M8 8h8M8 12h8M8 16h5"/></svg></span><h2>No sources yet</h2><p>Add your first logs and give the device a name. It will appear here automatically.</p><button class="button primary" data-import>＋ Add logs</button></div>';
+  renderLiveSources();
+}
+function renderLiveSources() {
+  const list = $('#live-source-list');
+  if (!list) return;
+  const sources = state.liveSources || [];
+  list.innerHTML = sources.length ? sources.map(source => {
+    const config = source.config || {};
+    const counters = source.counters || {};
+    const details = source.details || {};
+    const kind = source.kind === 'file' ? 'File tail' : 'TCP syslog';
+    const endpoint = source.kind === 'file'
+      ? `<code>${esc(config.path)}</code>`
+      : `${esc(config.host)}:${esc(config.port)} · ${esc(config.framing)}`;
+    const status = source.status === 'running' ? 'Running' : source.status === 'error' ? 'Paused · needs attention' : 'Stopped';
+    const actions = source.status === 'stopped'
+      ? `<button class="button" data-live-control data-live-action="start" data-source-id="${esc(source.source_id)}">Start</button>`
+      : `<button class="button" data-live-control data-live-action="stop" data-source-id="${esc(source.source_id)}">Stop</button>${source.kind === 'file' && source.status === 'error' ? `<button class="button" data-live-control data-live-action="rebase-end" data-source-id="${esc(source.source_id)}">Rebase at end</button><button class="button" data-live-control data-live-action="rebase-start" data-source-id="${esc(source.source_id)}">Rebase from start</button>` : ''}`;
+    const lastError = source.last_error || details.last_error;
+    const tcpCounts = source.kind === 'tcp' ? `<div><strong>${number(details.connections_accepted)}</strong><span>Connections</span></div><div><strong>${number(details.frame_errors)}</strong><span>Frame errors</span></div>` : '';
+    return `<article class="live-source-card"><div class="live-source-heading"><div><span class="eyebrow">${kind}</span><h3>${esc(source.source_name)}</h3></div><span class="live-status ${source.status}">${status}</span></div><p class="live-endpoint">${endpoint}</p><div class="live-counters"><div><strong>${number(counters.received)}</strong><span>Received</span></div><div><strong>${number(counters.retained)}</strong><span>Retained</span></div><div><strong>${number(counters.rejected)}</strong><span>Rejected</span></div><div><strong>${number(counters.pending)}</strong><span>Pending</span></div>${tcpCounts}</div>${lastError ? `<p class="live-error" role="alert">${esc(lastError)}</p>` : ''}<div class="live-actions">${actions}</div></article>`;
+  }).join('') : '<p class="live-empty">No live sources configured. Start a file tail or TCP listener above.</p>';
+  $$('[data-live-control]').forEach(button => button.disabled = !connected || hosted);
 }
 function renderActivity() {
   $('#activity-list').innerHTML = state.audit.length ? state.audit.map(item => {
@@ -243,6 +272,16 @@ document.addEventListener('click', async event => {
     if (button.dataset.filter) { setFilter(button.dataset.filter); return; }
     if (button.dataset.inspect) { await inspect(Number(button.dataset.inspect)); return; }
     if (button.dataset.source) { changeView('logs'); $('#source-filter').value = button.dataset.source; $('#search').value = ''; setFilter('all'); return; }
+    if (button.dataset.liveAction) {
+      button.disabled = true;
+      const sourceId = button.dataset.sourceId;
+      if (button.dataset.liveAction === 'start') await api('/api/live/source/start', {source_id:sourceId});
+      else if (button.dataset.liveAction === 'stop') await api('/api/live/source/stop', {source_id:sourceId});
+      else await api('/api/live/source/rebase', {source_id:sourceId, start_at_end:button.dataset.liveAction === 'rebase-end'});
+      await refresh();
+      notify(`${button.dataset.liveAction.startsWith('rebase') ? 'File source rebased' : `Live source ${button.dataset.liveAction === 'start' ? 'started' : 'stopped'}.`} Incoming records remain subject to review.`);
+      return;
+    }
     if (button.id === 'empty-action') { $('#search').value = ''; $('#source-filter').value = ''; setFilter('all'); }
     if (button.id === 'previous-page') { page--; await refresh(); }
     if (button.id === 'next-page') { page++; await refresh(); }
@@ -254,7 +293,7 @@ document.addEventListener('click', async event => {
       const warning = 'Delete all workspace records, originals, mappings, and history? This cannot be undone. Your account remains. Previously downloaded or separately exported copies are not deleted.';
       if (!window.confirm(warning)) return;
       await api('/api/workspace/delete', {confirm:true});
-      state = {events:[], counts:{normalized:0,needs_mapping:0,drift:0,parsed:0,quarantined:0}, contracts:[], audit:[], targets:[], raw_bytes:0};
+      state = {events:[], counts:{normalized:0,needs_mapping:0,drift:0,parsed:0,quarantined:0}, contracts:[], audit:[], targets:[], raw_bytes:0, liveSources:[]};
       signature = ''; selected = null; filter = 'all'; page = 1;
       if ($('#detail-dialog').open) $('#detail-dialog').close();
       renderWorkspace();
@@ -332,7 +371,48 @@ $('#import-form').addEventListener('submit', async event => {
     else { $('#import-error').textContent = error.message; $('#import-error').hidden = false; }
   } finally { importing = false; button.disabled = !connected; $('#delete-workspace').disabled = !connected; button.textContent = 'Add logs →'; }
 });
+$('#file-tail-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = form.querySelector('button[type="submit"]');
+  button.disabled = true;
+  try {
+    await api('/api/live/file/start', {
+      source_id:crypto.randomUUID(),
+      source_name:$('#live-file-name').value.trim(),
+      path:$('#live-file-path').value.trim(),
+      start_at_end:$('#live-file-start-end').checked,
+    });
+    form.reset();
+    $('#live-file-start-end').checked = true;
+    await refresh();
+    notify('File tail started. Incoming records remain subject to review.');
+  } catch (error) { notify(error.message, true); }
+  finally { button.disabled = !connected || hosted; }
+});
+$('#tcp-source-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = form.querySelector('button[type="submit"]');
+  button.disabled = true;
+  try {
+    const result = await api('/api/live/tcp/start', {
+      source_id:crypto.randomUUID(),
+      source_name:$('#live-tcp-name').value.trim(),
+      host:$('#live-tcp-host').value.trim(),
+      port:Number($('#live-tcp-port').value),
+      framing:$('#live-tcp-framing').value,
+    });
+    form.reset();
+    $('#live-tcp-host').value = '127.0.0.1';
+    $('#live-tcp-port').value = String(result.source.bound_address.port);
+    await refresh();
+    notify(`TCP syslog listener started on ${result.source.bound_address.host}:${result.source.bound_address.port}. Incoming records remain subject to review.`);
+  } catch (error) { notify(error.message, true); }
+  finally { button.disabled = !connected || hosted; }
+});
 $$('[data-import]').forEach(button => button.disabled = true);
+$$('[data-live-control]').forEach(button => button.disabled = true);
 startWorkspace().catch(error => { document.documentElement.classList.remove('hosted-preload'); $('#boot-screen').hidden = true; setConnection(false); notify(error.message, true); });
 setInterval(() => { if (!document.hidden) refresh().catch(() => {}); }, 10000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh().catch(() => {}); });
@@ -354,6 +434,7 @@ async function startWorkspace() {
   document.documentElement.classList.remove('hosted-preload');
   $('#boot-screen').hidden = true;
   hosted = session.hosted; authenticated = session.authenticated;
+  $('#live-controls').hidden = hosted;
   if (hosted) {
     $('.help-footer').textContent = 'The online service runs in your browser. Free hosting may take a moment to wake up after inactivity.';
     $('#ai-overview small').textContent = 'Check each suggested match before saving. Uncertain fields remain unassigned.';

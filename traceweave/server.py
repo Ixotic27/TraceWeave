@@ -14,8 +14,14 @@ from urllib.parse import urlparse, parse_qs
 from .engine import Engine
 from .learning import model_info
 from .cloud import CloudExport
+from .live_sources import LiveSourceManager
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class LocalHTTPServer(HTTPServer):
+    def service_actions(self):
+        self.live_sources.tick()
 
 
 def csv_records(raw):
@@ -110,6 +116,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(model_info())
         if path == "/api/cloud":
             return self.send(self.server.cloud.status())
+        if path == "/api/live/sources":
+            return self.send({"sources": self.server.live_sources.sources()})
         if path == "/api/verify":
             return self.send(self.engine.verify())
         if path == "/api/export":
@@ -160,9 +168,40 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(self.server.cloud.check())
             if path == "/api/cloud/sync":
                 return self.send(self.server.cloud.sync(data.get("include_originals")))
+            if path == "/api/live/file/start":
+                source = self.server.live_sources.start_file(
+                    data["source_id"],
+                    data["source_name"],
+                    data["path"],
+                    data.get("start_at_end", True),
+                )
+                return self.send({"source": source})
+            if path == "/api/live/tcp/start":
+                source = self.server.live_sources.start_tcp(
+                    data["source_id"],
+                    data["source_name"],
+                    data.get("host", "127.0.0.1"),
+                    data.get("port", 1514),
+                    data.get("framing", "auto"),
+                )
+                return self.send({"source": source})
+            if path == "/api/live/source/start":
+                return self.send({"source": self.server.live_sources.start_saved(data["source_id"])})
+            if path == "/api/live/source/stop":
+                return self.send({"sources": self.server.live_sources.stop(data["source_id"])})
+            if path == "/api/live/source/rebase":
+                source_id = data["source_id"]
+                result = self.server.live_sources.rebase_file(
+                    source_id,
+                    data.get("start_at_end", True),
+                )
+                return self.send({"source_id": source_id, "details": result})
             if path == "/api/workspace/delete":
                 if data.get("confirm") is not True:
                     raise ValueError("Explicit confirmation is required to delete workspace data")
+                live_sources = getattr(self.server, "live_sources", None)
+                if live_sources is not None:
+                    live_sources.clear()
                 engine.clear()
                 cloud = getattr(self.server, "cloud", None)
                 if cloud:
@@ -214,6 +253,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/rollback":
                 return self.send(engine.rollback(data["source"], data["fingerprint"]))
             return self.send({"error": "Not found"}, 404)
+        except OSError as exc:
+            return self.send({"error": str(exc)}, 409)
+        except RuntimeError as exc:
+            return self.send({"error": str(exc)}, 409)
         except (ValueError, TypeError, KeyError, AttributeError, binascii.Error) as exc:
             return self.send({"error": str(exc)}, 400)
 
@@ -225,9 +268,10 @@ def main():
     parser.add_argument("--watch-docs", action="store_true", help="Record source/document changes automatically")
     args = parser.parse_args()
     Path(args.db).parent.mkdir(parents=True, exist_ok=True)
-    server = HTTPServer(("127.0.0.1", args.port), Handler)
+    server = LocalHTTPServer(("127.0.0.1", args.port), Handler)
     server.engine = Engine(args.db)
     server.cloud = CloudExport(server.engine)
+    server.live_sources = LiveSourceManager(server.engine)
     if args.watch_docs:
         from scripts.changelog import watch, record
         record("Development server started; automatic file-change tracking enabled")
@@ -238,8 +282,13 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
-        server.engine.close()
-        server.server_close()
+        try:
+            server.live_sources.stop_all()
+        finally:
+            try:
+                server.engine.close()
+            finally:
+                server.server_close()
 
 
 if __name__ == "__main__":
